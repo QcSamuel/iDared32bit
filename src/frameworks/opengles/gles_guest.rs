@@ -13,17 +13,19 @@
 //! every time is never going to cause a problem in practice.
 
 use touchHLE_gl_bindings::gles11::{
-    ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER_BINDING, VERTEX_ARRAY_BUFFER_BINDING,
-    WRITE_ONLY_OES,
+    ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER_BINDING, WRITE_ONLY_OES,
 };
 
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::opengles::eagl::EAGLContextHostObject;
-use crate::gles::{gles11_raw as gles11, GLES}; // constants only
+use crate::gles::{gles11_raw as gles11, gles20_raw as gles20, GLES}; // constants only
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::nil;
 use crate::Environment;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::slice::from_raw_parts;
 
 // These types are the same size in guest code (32-bit) and host code (64-bit).
@@ -61,6 +63,7 @@ const SUPPORTED_COMPRESSED_TEXTURE_FORMATS: &[GLenum] = &[
 ///
 /// In case of missing EAGL context for a current thread,
 /// returns a default value.
+#[track_caller]
 fn with_ctx_and_mem<T, U: Default>(env: &mut Environment, f: T) -> U
 where
     T: FnOnce(&mut dyn GLES, &mut Mem) -> U,
@@ -71,6 +74,11 @@ where
         .current_ctx_for_thread(env.current_thread)
         .is_none()
     {
+        // It didn't fall back to OpenGL ES 1, so it can never draw: report
+        // that, rather than show nothing forever.
+        if super::GLES2_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            panic!("App made OpenGL ES calls after OpenGL ES 2.0 was refused");
+        }
         log!(
             "Warning: No EAGLContext for thread {}! Ignoring OpenGL ES call, returning default value.",
             env.current_thread
@@ -78,6 +86,7 @@ where
         return U::default();
     }
 
+    let log_errors = env.options.log_gl_errors;
     let mut gles = super::sync_context(
         &mut env.framework_state.opengles,
         &mut env.objc,
@@ -88,9 +97,14 @@ where
     );
 
     //panic_on_gl_errors(&mut *gles);
+    if log_errors {
+        log_gl_errors(gles.as_mut(), "before");
+    }
     let res = f(gles.as_mut(), &mut env.mem);
     //panic_on_gl_errors(&mut *gles);
-    #[allow(clippy::let_and_return)]
+    if log_errors {
+        log_gl_errors(gles.as_mut(), "after");
+    }
     res
 }
 
@@ -99,10 +113,12 @@ where
 /// Needed because for return types such as `*mut GLvoid` we cannnot
 /// return a default value in case EAGL context is missing for
 /// a current thread.
+#[track_caller]
 fn with_ctx_and_mem_no_skip<T, U>(env: &mut Environment, f: T) -> U
 where
     T: FnOnce(&mut dyn GLES, &mut Mem) -> U,
 {
+    let log_errors = env.options.log_gl_errors;
     let mut gles = super::sync_context(
         &mut env.framework_state.opengles,
         &mut env.objc,
@@ -113,10 +129,43 @@ where
     );
 
     //panic_on_gl_errors(&mut **gles);
+    if log_errors {
+        log_gl_errors(gles.as_mut(), "before");
+    }
     let res = f(gles.as_mut(), &mut env.mem);
     //panic_on_gl_errors(&mut **gles);
-    #[allow(clippy::let_and_return)]
+    if log_errors {
+        log_gl_errors(gles.as_mut(), "after");
+    }
     res
+}
+
+/// For `--log-gl-errors`: logs each error once per call site. The errors
+/// are taken, so the app's own `glGetError` no longer sees them.
+#[track_caller]
+fn log_gl_errors(gles: &mut dyn GLES, when: &str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(u32, GLenum, bool)>>> = Mutex::new(None);
+    let line = std::panic::Location::caller().line();
+    loop {
+        let err = unsafe { gles.GetError() };
+        if err == 0 {
+            break;
+        }
+        let mut seen = SEEN.lock().unwrap();
+        if seen
+            .get_or_insert_with(HashSet::new)
+            .insert((line, err, when == "after"))
+        {
+            log!(
+                "GL error {:#x} {} the call at gles_guest.rs:{}",
+                err,
+                when,
+                line,
+            );
+        }
+    }
 }
 
 /// Useful for debugging
@@ -134,6 +183,14 @@ fn panic_on_gl_errors(gles: &mut dyn GLES) {
     if did_error {
         panic!();
     }
+}
+
+/// Whether the current context is an OpenGL ES 2.0 one, which has no
+/// fixed-function state (`--allow-opengl-es-2`).
+fn is_es2(env: &mut Environment) -> bool {
+    let thread = env.current_thread;
+    let ctx = *env.framework_state.opengles.current_ctx_for_thread(thread);
+    ctx.is_some_and(|ctx| env.objc.borrow::<EAGLContextHostObject>(ctx).api == 2)
 }
 
 // Generic state manipulation
@@ -196,6 +253,7 @@ fn glGetFloatv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfloat>) {
     });
 }
 fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         match pname {
             gles11::NUM_COMPRESSED_TEXTURE_FORMATS => {
@@ -220,6 +278,17 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
                 // TODO: This is an OpenGL ES 2.0 extension, not supported yet
                 mem.write(params, 1 as _);
             }
+            gles11::FRAMEBUFFER_BINDING_OES | gles11::RENDERBUFFER_BINDING_OES => {
+                let mut host = 0;
+                unsafe { gles.GetIntegerv(pname, &mut host) };
+                let names = names.borrow();
+                let map = if pname == gles11::FRAMEBUFFER_BINDING_OES {
+                    &names.framebuffers
+                } else {
+                    &names.renderbuffers
+                };
+                mem.write(params, FboNames::to_guest(map, host as _) as _);
+            }
             _ => {
                 let params = mem.ptr_at_mut(params, 16 /* upper bound */);
                 unsafe { gles.GetIntegerv(pname, params) };
@@ -229,8 +298,17 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
 }
 fn glGetPointerv(env: &mut Environment, pname: GLenum, params: MutPtr<ConstVoidPtr>) {
     use crate::gles::gles1_on_gl2::{ArrayInfo, ARRAYS};
-    let &ArrayInfo { buffer_binding, .. } =
-        ARRAYS.iter().find(|info| info.pointer == pname).unwrap();
+    let buffer_binding = if pname == gles11::POINT_SIZE_ARRAY_POINTER_OES {
+        gles11::POINT_SIZE_ARRAY_BUFFER_BINDING_OES
+    } else if pname == gles11::MATRIX_INDEX_ARRAY_POINTER_OES {
+        gles11::MATRIX_INDEX_ARRAY_BUFFER_BINDING_OES
+    } else if pname == gles11::WEIGHT_ARRAY_POINTER_OES {
+        gles11::WEIGHT_ARRAY_BUFFER_BINDING_OES
+    } else {
+        let &ArrayInfo { buffer_binding, .. } =
+            ARRAYS.iter().find(|info| info.pointer == pname).unwrap();
+        buffer_binding
+    };
     with_ctx_and_mem(env, |gles, mem| {
         // params always points to just one pointer for this function
         let mut host_pointer_or_offset = std::ptr::null();
@@ -245,6 +323,28 @@ fn glGetTexEnviv(env: &mut Environment, target: GLenum, pname: GLenum, params: M
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 16 /* upper bound */);
         unsafe { gles.GetTexEnviv(target, pname, params) };
+    });
+}
+fn glGetTexParameteriv(
+    env: &mut Environment,
+    target: GLenum,
+    pname: GLenum,
+    params: MutPtr<GLint>,
+) {
+    with_ctx_and_mem(env, |gles, mem| {
+        let params = mem.ptr_at_mut(params, 1 /* upper bound */);
+        unsafe { gles.GetTexParameteriv(target, pname, params) };
+    });
+}
+fn glGetTexParameterfv(
+    env: &mut Environment,
+    target: GLenum,
+    pname: GLenum,
+    params: MutPtr<GLfloat>,
+) {
+    with_ctx_and_mem(env, |gles, mem| {
+        let params = mem.ptr_at_mut(params, 1 /* upper bound */);
+        unsafe { gles.GetTexParameterfv(target, pname, params) };
     });
 }
 fn glGetTexEnvfv(env: &mut Environment, target: GLenum, pname: GLenum, params: MutPtr<GLfloat>) {
@@ -264,12 +364,25 @@ fn glFlush(env: &mut Environment) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Flush() })
 }
 fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
-    let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&name) {
+    let es2 = is_es2(env);
+    let key = (name, es2);
+    let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&key) {
         str
     } else {
         let new_str = with_ctx_and_mem(env, |_gles, mem| {
             // Those values are extracted from the iPod touch 2nd gen, iOS 4.2.1
             let s: &[u8] = match name {
+                // An SGX GPU's, as of iOS 4 (from memory). Games check the
+                // version to pick their OpenGL ES 2.0 renderer. Extensions
+                // are the ES 1.1 ones that ES 2.0 still has.
+                gles11::RENDERER if es2 => b"PowerVR SGX 535",
+                gles11::VERSION if es2 => b"OpenGL ES 2.0 IMGSGX535-63.24",
+                gles20::SHADING_LANGUAGE_VERSION if es2 => {
+                    b"OpenGL ES GLSL ES 1.00"
+                }
+                gles11::EXTENSIONS if es2 => {
+                    b"GL_APPLE_framebuffer_multisample GL_APPLE_texture_max_level GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_IMG_read_format GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888 GL_OES_depth24 GL_OES_mapbuffer GL_OES_rgb8_rgba8 GL_OES_vertex_array_object "
+                }
                 gles11::VENDOR => {
                     b"Imagination Technologies"
                 }
@@ -289,7 +402,7 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
         env.framework_state
             .opengles
             .strings_cache
-            .insert(name, new_str);
+            .insert(key, new_str);
         new_str
     };
     log_dbg!("glGetString({}) => {:?}", name, res);
@@ -715,10 +828,62 @@ fn glVertexPointer(
     })
 }
 
+// OES_matrix_palette
+fn glCurrentPaletteMatrixOES(env: &mut Environment, index: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.CurrentPaletteMatrixOES(index)
+    })
+}
+fn glLoadPaletteFromModelViewMatrixOES(env: &mut Environment) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.LoadPaletteFromModelViewMatrixOES()
+    })
+}
+fn glMatrixIndexPointerOES(
+    env: &mut Environment,
+    size: GLint,
+    type_: GLenum,
+    stride: GLsizei,
+    pointer: ConstVoidPtr,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let pointer =
+            translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
+        gles.MatrixIndexPointerOES(size, type_, stride, pointer)
+    })
+}
+fn glWeightPointerOES(
+    env: &mut Environment,
+    size: GLint,
+    type_: GLenum,
+    stride: GLsizei,
+    pointer: ConstVoidPtr,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let pointer =
+            translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
+        gles.WeightPointerOES(size, type_, stride, pointer)
+    })
+}
+
+fn glPointSizePointerOES(
+    env: &mut Environment,
+    type_: GLenum,
+    stride: GLsizei,
+    pointer: ConstVoidPtr,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let pointer =
+            translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
+        gles.PointSizePointerOES(type_, stride, pointer)
+    })
+}
+
 // Drawing
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    let es2 = is_es2(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        let fog_state_backup = clamp_fog_state_values(gles);
+        let fog_state_backup = (!es2).then(|| clamp_fog_state_values(gles)).flatten();
         gles.DrawArrays(mode, first, count);
         restore_fog_state_values(gles, fog_state_backup);
     })
@@ -730,8 +895,9 @@ fn glDrawElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    let es2 = is_es2(env);
     with_ctx_and_mem(env, |gles, mem| unsafe {
-        let fog_state_backup = clamp_fog_state_values(gles);
+        let fog_state_backup = (!es2).then(|| clamp_fog_state_values(gles)).flatten();
         let indices = translate_pointer_or_offset_to_host(
             gles,
             mem,
@@ -1126,6 +1292,27 @@ fn glCompressedTexImage2D(
         )
     })
 }
+fn glCompressedTexSubImage2D(
+    env: &mut Environment,
+    target: GLenum,
+    level: GLint,
+    xoffset: GLint,
+    yoffset: GLint,
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    image_size: GLsizei,
+    data: ConstVoidPtr,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let data = mem
+            .ptr_at(data.cast::<u8>(), image_size.try_into().unwrap())
+            .cast();
+        gles.CompressedTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, image_size, data,
+        )
+    })
+}
 fn glCopyTexImage2D(
     env: &mut Environment,
     target: GLenum,
@@ -1225,38 +1412,130 @@ fn glMultiTexCoord4x(
 }
 
 // OES_framebuffer_object
+
+/// The app's framebuffer and renderbuffer names, mapped to the host's.
+/// On iOS, SDL makes its view's framebuffer and renderbuffers in every
+/// context first, so the host's names don't start at 1 as on a device,
+/// and an app binding a name it assumes (e.g. framebuffer 1) would get
+/// SDL's. Each map goes from the app's name to the host's.
+#[derive(Default)]
+pub struct FboNames {
+    framebuffers: HashMap<GLuint, GLuint>,
+    renderbuffers: HashMap<GLuint, GLuint>,
+}
+impl FboNames {
+    /// The lowest names not in use, as a device would give.
+    fn gen(map: &mut HashMap<GLuint, GLuint>, hosts: &[GLuint]) -> Vec<GLuint> {
+        let mut guest = 1;
+        hosts
+            .iter()
+            .map(|&host| {
+                while map.contains_key(&guest) {
+                    guest += 1;
+                }
+                map.insert(guest, host);
+                guest
+            })
+            .collect()
+    }
+    fn to_guest(map: &HashMap<GLuint, GLuint>, host: GLuint) -> GLuint {
+        map.iter()
+            .find(|&(_, &h)| h == host)
+            .map_or(0, |(&guest, _)| guest)
+    }
+}
+
+fn fbo_names(env: &mut Environment) -> Rc<RefCell<FboNames>> {
+    let current_ctx = env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread);
+    match *current_ctx {
+        Some(ctx) => env
+            .objc
+            .borrow::<EAGLContextHostObject>(ctx)
+            .fbo_names
+            .clone(),
+        None => Default::default(),
+    }
+}
+
 fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<GLuint>) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at_mut(framebuffers, n_usize);
-        unsafe { gles.GenFramebuffersOES(n, framebuffers) }
+        let mut hosts = vec![0; n_usize as usize];
+        unsafe { gles.GenFramebuffersOES(n, hosts.as_mut_ptr()) };
+        let guests = FboNames::gen(&mut names.borrow_mut().framebuffers, &hosts);
+        for (i, guest) in guests.into_iter().enumerate() {
+            mem.write(framebuffers + i as GuestUSize, guest);
+        }
     })
 }
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let renderbuffers = mem.ptr_at_mut(renderbuffers, n_usize);
-        unsafe { gles.GenRenderbuffersOES(n, renderbuffers) }
+        let mut hosts = vec![0; n_usize as usize];
+        unsafe { gles.GenRenderbuffersOES(n, hosts.as_mut_ptr()) };
+        let guests = FboNames::gen(&mut names.borrow_mut().renderbuffers, &hosts);
+        for (i, guest) in guests.into_iter().enumerate() {
+            mem.write(renderbuffers + i as GuestUSize, guest);
+        }
     })
 }
 fn glIsFramebufferOES(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.IsFramebufferOES(framebuffer)
+        match names.borrow().framebuffers.get(&framebuffer) {
+            Some(&host) => gles.IsFramebufferOES(host),
+            None => gles11::FALSE,
+        }
     })
 }
 fn glIsRenderbufferOES(env: &mut Environment, renderbuffer: GLuint) -> GLboolean {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.IsRenderbufferOES(renderbuffer)
+        match names.borrow().renderbuffers.get(&renderbuffer) {
+            Some(&host) => gles.IsRenderbufferOES(host),
+            None => gles11::FALSE,
+        }
     })
 }
 fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.BindFramebufferOES(target, framebuffer)
+        let map = &mut names.borrow_mut().framebuffers;
+        // As in OpenGL, binding a name that wasn't made makes it.
+        let host = match map.get(&framebuffer) {
+            _ if framebuffer == 0 => 0,
+            Some(&host) => host,
+            None => {
+                let mut host = 0;
+                gles.GenFramebuffersOES(1, &mut host);
+                map.insert(framebuffer, host);
+                host
+            }
+        };
+        gles.BindFramebufferOES(target, host)
     })
 }
 fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.BindRenderbufferOES(target, renderbuffer)
+        let map = &mut names.borrow_mut().renderbuffers;
+        // As in OpenGL, binding a name that wasn't made makes it.
+        let host = match map.get(&renderbuffer) {
+            _ if renderbuffer == 0 => 0,
+            Some(&host) => host,
+            None => {
+                let mut host = 0;
+                gles.GenRenderbuffersOES(1, &mut host);
+                map.insert(renderbuffer, host);
+                host
+            }
+        };
+        gles.BindRenderbufferOES(target, host)
     })
 }
 fn glRenderbufferStorageOES(
@@ -1269,10 +1548,26 @@ fn glRenderbufferStorageOES(
     // apply scale hack: give the app a larger framebuffer than it asked for
     let factor = env.options.scale_hack.get() as GLsizei;
     let (width, height) = (width * factor, height * factor);
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.RenderbufferStorageOES(target, internalformat, width, height)
-    })
+    let bound = with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.RenderbufferStorageOES(target, internalformat, width, height);
+        let mut bound = 0;
+        gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut bound);
+        bound as GLuint
+    });
+    if bound != 0 {
+        let stencils = &mut current_ctx_host_object(env).stencil_renderbuffers;
+        if internalformat == STENCIL_INDEX8_OES {
+            stencils.insert(bound);
+        } else {
+            stencils.remove(&bound);
+        }
+    }
 }
+/// `GL_OES_stencil8`'s format. iOS only has stencil packed with depth
+/// (`GL_OES_packed_depth_stencil`), so a separate stencil renderbuffer
+/// next to a depth one leaves the framebuffer incomplete.
+const STENCIL_INDEX8_OES: GLenum = 0x8D48;
+const DEPTH24_STENCIL8_OES: GLenum = 0x88F0;
 fn glFramebufferRenderbufferOES(
     env: &mut Environment,
     target: GLenum,
@@ -1280,8 +1575,56 @@ fn glFramebufferRenderbufferOES(
     renderbuffertarget: GLenum,
     renderbuffer: GLuint,
 ) {
+    let renderbuffer = match fbo_names(env).borrow().renderbuffers.get(&renderbuffer) {
+        _ if renderbuffer == 0 => 0,
+        Some(&host) => host,
+        // Not a renderbuffer: an error, but not one of SDL's.
+        None => GLuint::MAX,
+    };
+    let (depth, stencil) = with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.FramebufferRenderbufferOES(target, attachment, renderbuffertarget, renderbuffer);
+        let attached = |gles: &mut dyn GLES, attachment| {
+            let (mut type_, mut name) = (0, 0);
+            let type_pname = gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES;
+            let name_pname = gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES;
+            gles.GetFramebufferAttachmentParameterivOES(target, attachment, type_pname, &mut type_);
+            gles.GetFramebufferAttachmentParameterivOES(target, attachment, name_pname, &mut name);
+            if type_ as GLenum == gles11::RENDERBUFFER_OES {
+                name as GLuint
+            } else {
+                0
+            }
+        };
+        (
+            attached(gles, gles11::DEPTH_ATTACHMENT_OES),
+            attached(gles, gles11::STENCIL_ATTACHMENT_OES),
+        )
+    });
+    if depth == 0
+        || depth == stencil
+        || !current_ctx_host_object(env)
+            .stencil_renderbuffers
+            .contains(&stencil)
+    {
+        return;
+    }
+    // Make the depth renderbuffer packed depth and stencil, and use it for
+    // both. The stencil renderbuffer is left unused.
+    log_dbg!(
+        "Packing stencil renderbuffer {} into depth {}",
+        stencil,
+        depth
+    );
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.FramebufferRenderbufferOES(target, attachment, renderbuffertarget, renderbuffer)
+        let rb = gles11::RENDERBUFFER_OES;
+        let (mut old, mut width, mut height) = (0, 0, 0);
+        gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut old);
+        gles.BindRenderbufferOES(rb, depth);
+        gles.GetRenderbufferParameterivOES(rb, gles11::RENDERBUFFER_WIDTH_OES, &mut width);
+        gles.GetRenderbufferParameterivOES(rb, gles11::RENDERBUFFER_HEIGHT_OES, &mut height);
+        gles.RenderbufferStorageOES(rb, DEPTH24_STENCIL8_OES, width, height);
+        gles.BindRenderbufferOES(rb, old as GLuint);
+        gles.FramebufferRenderbufferOES(target, gles11::STENCIL_ATTACHMENT_OES, rb, depth);
     })
 }
 fn glFramebufferTexture2DOES(
@@ -1303,9 +1646,23 @@ fn glGetFramebufferAttachmentParameterivOES(
     pname: GLenum,
     params: MutPtr<GLint>,
 ) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 1);
-        unsafe { gles.GetFramebufferAttachmentParameterivOES(target, attachment, pname, params) }
+        unsafe { gles.GetFramebufferAttachmentParameterivOES(target, attachment, pname, params) };
+        if pname == gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES {
+            let mut type_ = 0;
+            let type_pname = gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES;
+            unsafe {
+                gles.GetFramebufferAttachmentParameterivOES(
+                    target, attachment, type_pname, &mut type_,
+                );
+            }
+            if type_ as GLenum == gles11::RENDERBUFFER_OES {
+                let map = &names.borrow().renderbuffers;
+                unsafe { *params = FboNames::to_guest(map, *params as _) as _ };
+            }
+        }
     })
 }
 fn glGetRenderbufferParameterivOES(
@@ -1331,17 +1688,27 @@ fn glCheckFramebufferStatusOES(env: &mut Environment, target: GLenum) -> GLenum 
     })
 }
 fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at(framebuffers, n_usize);
-        unsafe { gles.DeleteFramebuffersOES(n, framebuffers) }
+        let map = &mut names.borrow_mut().framebuffers;
+        // Names that weren't made are ignored, as in OpenGL.
+        let hosts: Vec<GLuint> = (0..n_usize)
+            .filter_map(|i| map.remove(&mem.read(framebuffers + i)))
+            .collect();
+        unsafe { gles.DeleteFramebuffersOES(hosts.len() as _, hosts.as_ptr()) }
     })
 }
 fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
+    let names = fbo_names(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let renderbuffers = mem.ptr_at(renderbuffers, n_usize);
-        unsafe { gles.DeleteRenderbuffersOES(n, renderbuffers) }
+        let map = &mut names.borrow_mut().renderbuffers;
+        // Names that weren't made are ignored, as in OpenGL.
+        let hosts: Vec<GLuint> = (0..n_usize)
+            .filter_map(|i| map.remove(&mem.read(renderbuffers + i)))
+            .collect();
+        unsafe { gles.DeleteRenderbuffersOES(hosts.len() as _, hosts.as_ptr()) }
     })
 }
 fn glDiscardFramebufferEXT(
@@ -1357,6 +1724,26 @@ fn glDiscardFramebufferEXT(
         target,
         num_attachments
     );
+}
+fn glRenderbufferStorageMultisampleAPPLE(
+    env: &mut Environment,
+    target: GLenum,
+    samples: GLsizei,
+    internalformat: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+) {
+    // apply scale hack, as glRenderbufferStorageOES does
+    let factor = env.options.scale_hack.get() as GLsizei;
+    let (width, height) = (width * factor, height * factor);
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.RenderbufferStorageMultisampleAPPLE(target, samples, internalformat, width, height)
+    })
+}
+fn glResolveMultisampleFramebufferAPPLE(env: &mut Environment) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.ResolveMultisampleFramebufferAPPLE()
+    })
 }
 fn glGenerateMipmapOES(env: &mut Environment, target: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GenerateMipmapOES(target) })
@@ -1485,6 +1872,703 @@ unsafe fn restore_fog_state_values(gles: &mut dyn GLES, from_backup: Option<(f32
     }
 }
 
+// OpenGL ES 2.0 (only what games seen so far use)
+fn glCreateShader(env: &mut Environment, type_: GLenum) -> GLuint {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.CreateShader(type_) })
+}
+fn glShaderSource(
+    env: &mut Environment,
+    shader: GLuint,
+    count: GLsizei,
+    strings: ConstPtr<ConstPtr<u8>>,
+    lengths: ConstPtr<GLint>,
+) {
+    let mut source = Vec::new();
+    for i in 0..count.max(0) as GuestUSize {
+        let string = env.mem.read(strings + i);
+        let length = if lengths.is_null() {
+            -1
+        } else {
+            env.mem.read(lengths + i)
+        };
+        if length < 0 {
+            source.extend_from_slice(env.mem.cstr_at(string));
+        } else {
+            source.extend_from_slice(env.mem.bytes_at(string, length as GuestUSize));
+        }
+    }
+    let source = String::from_utf8_lossy(&source).into_owned();
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.ShaderSource(shader, &source)
+    })
+}
+fn glCompileShader(env: &mut Environment, shader: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.CompileShader(shader);
+        let mut ok = 0;
+        gles.GetShaderiv(shader, gles20::COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            log!(
+                "Shader {} failed to compile: {}",
+                shader,
+                gles.GetShaderInfoLog(shader)
+            );
+        }
+    })
+}
+fn glDeleteShader(env: &mut Environment, shader: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.DeleteShader(shader) })
+}
+fn glCreateProgram(env: &mut Environment) -> GLuint {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.CreateProgram() })
+}
+fn glAttachShader(env: &mut Environment, program: GLuint, shader: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.AttachShader(program, shader)
+    })
+}
+fn glDetachShader(env: &mut Environment, program: GLuint, shader: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.DetachShader(program, shader)
+    })
+}
+fn glLinkProgram(env: &mut Environment, program: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.LinkProgram(program);
+        let mut ok = 0;
+        gles.GetProgramiv(program, gles20::LINK_STATUS, &mut ok);
+        if ok == 0 {
+            log!(
+                "Program {} failed to link: {}",
+                program,
+                gles.GetProgramInfoLog(program)
+            );
+        }
+    })
+}
+fn glUseProgram(env: &mut Environment, program: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.UseProgram(program) })
+}
+fn glDeleteProgram(env: &mut Environment, program: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.DeleteProgram(program) })
+}
+fn glGetAttribLocation(env: &mut Environment, program: GLuint, name: ConstPtr<u8>) -> GLint {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let name = mem.ptr_at(name, mem.cstr_at(name).len() as GuestUSize + 1);
+        gles.GetAttribLocation(program, name as *const _)
+    })
+}
+fn glGetUniformLocation(env: &mut Environment, program: GLuint, name: ConstPtr<u8>) -> GLint {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let name = mem.ptr_at(name, mem.cstr_at(name).len() as GuestUSize + 1);
+        gles.GetUniformLocation(program, name as *const _)
+    })
+}
+fn glUniform1i(env: &mut Environment, location: GLint, v0: GLint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Uniform1i(location, v0) })
+}
+fn glUniform4f(
+    env: &mut Environment,
+    location: GLint,
+    v0: GLfloat,
+    v1: GLfloat,
+    v2: GLfloat,
+    v3: GLfloat,
+) {
+    let v = [v0, v1, v2, v3];
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.Uniform4fv(location, 1, v.as_ptr())
+    })
+}
+fn glUniform1fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, count.max(0) as GuestUSize);
+        gles.Uniform1fv(location, count, value)
+    })
+}
+fn glUniform2fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 2) as GuestUSize);
+        gles.Uniform2fv(location, count, value)
+    })
+}
+fn glUniform3fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 3) as GuestUSize);
+        gles.Uniform3fv(location, count, value)
+    })
+}
+fn glUniform4fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 4) as GuestUSize);
+        gles.Uniform4fv(location, count, value)
+    })
+}
+fn glUniform1f(env: &mut Environment, location: GLint, v0: GLfloat) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.Uniform1fv(location, 1, &v0)
+    })
+}
+fn glUniform1iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, count.max(0) as GuestUSize);
+        gles.Uniform1iv(location, count, value)
+    })
+}
+fn glUniform2iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 2) as GuestUSize);
+        gles.Uniform2iv(location, count, value)
+    })
+}
+fn glUniform3iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 3) as GuestUSize);
+        gles.Uniform3iv(location, count, value)
+    })
+}
+fn glUniform4iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 4) as GuestUSize);
+        gles.Uniform4iv(location, count, value)
+    })
+}
+fn glBindAttribLocation(env: &mut Environment, program: GLuint, index: GLuint, name: ConstPtr<u8>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let name = mem.ptr_at(name, mem.cstr_at(name).len() as GuestUSize + 1);
+        gles.BindAttribLocation(program, index, name as *const _)
+    })
+}
+fn glBlendFuncSeparate(
+    env: &mut Environment,
+    src_rgb: GLenum,
+    dst_rgb: GLenum,
+    src_alpha: GLenum,
+    dst_alpha: GLenum,
+) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.BlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha)
+    })
+}
+fn glBlendEquation(env: &mut Environment, mode: GLenum) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.BlendEquationSeparate(mode, mode)
+    })
+}
+fn glBlendEquationSeparate(env: &mut Environment, mode_rgb: GLenum, mode_alpha: GLenum) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.BlendEquationSeparate(mode_rgb, mode_alpha)
+    })
+}
+fn glStencilFuncSeparate(
+    env: &mut Environment,
+    face: GLenum,
+    func: GLenum,
+    ref_: GLint,
+    mask: GLuint,
+) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.StencilFuncSeparate(face, func, ref_, mask)
+    })
+}
+fn glStencilOpSeparate(
+    env: &mut Environment,
+    face: GLenum,
+    sfail: GLenum,
+    dpfail: GLenum,
+    dppass: GLenum,
+) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.StencilOpSeparate(face, sfail, dpfail, dppass)
+    })
+}
+fn glBlendColor(env: &mut Environment, r: GLclampf, g: GLclampf, b: GLclampf, a: GLclampf) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.BlendColor(r, g, b, a) })
+}
+fn glGetShaderiv(env: &mut Environment, shader: GLuint, pname: GLenum, params: MutPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        gles.GetShaderiv(shader, pname, mem.ptr_at_mut(params, 1))
+    })
+}
+fn glGetProgramiv(env: &mut Environment, program: GLuint, pname: GLenum, params: MutPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        gles.GetProgramiv(program, pname, mem.ptr_at_mut(params, 1))
+    })
+}
+/// Copies an info log as `glGet*InfoLog` does: cut to fit, null-terminated.
+fn write_info_log(
+    env: &mut Environment,
+    log: &str,
+    size: GLsizei,
+    len: MutPtr<GLsizei>,
+    out: MutPtr<u8>,
+) {
+    let n = log.len().min((size.max(1) - 1) as usize);
+    if size > 0 {
+        env.mem.bytes_at_mut(out, n as GuestUSize + 1)[..n].copy_from_slice(&log.as_bytes()[..n]);
+        env.mem.write(out + n as GuestUSize, 0);
+    }
+    if !len.is_null() {
+        env.mem.write(len, if size > 0 { n as GLsizei } else { 0 });
+    }
+}
+fn glGetShaderInfoLog(
+    env: &mut Environment,
+    shader: GLuint,
+    size: GLsizei,
+    len: MutPtr<GLsizei>,
+    out: MutPtr<u8>,
+) {
+    let log = with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GetShaderInfoLog(shader) });
+    write_info_log(env, &log, size, len, out);
+}
+fn glGetProgramInfoLog(
+    env: &mut Environment,
+    program: GLuint,
+    size: GLsizei,
+    len: MutPtr<GLsizei>,
+    out: MutPtr<u8>,
+) {
+    let log = with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GetProgramInfoLog(program) });
+    write_info_log(env, &log, size, len, out);
+}
+fn glGetShaderSource(
+    env: &mut Environment,
+    shader: GLuint,
+    size: GLsizei,
+    len: MutPtr<GLsizei>,
+    out: MutPtr<u8>,
+) {
+    let source = with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GetShaderSource(shader) });
+    write_info_log(env, &source, size, len, out);
+}
+/// `glGetActiveAttrib` and `glGetActiveUniform`, from what `get` gives.
+#[allow(clippy::too_many_arguments)]
+fn get_active(
+    env: &mut Environment,
+    get: fn(&mut dyn GLES, GLuint, GLuint) -> (GLint, GLenum, String),
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    len: MutPtr<GLsizei>,
+    size: MutPtr<GLint>,
+    type_: MutPtr<GLenum>,
+    name: MutPtr<u8>,
+) {
+    let (s, t, n) = with_ctx_and_mem(env, |gles, _mem| get(gles, program, index));
+    if t == 0 {
+        return; // An error, e.g. GL_INVALID_VALUE: outputs are left alone.
+    }
+    env.mem.write(size, s);
+    env.mem.write(type_, t);
+    write_info_log(env, &n, buf_size, len, name);
+}
+#[allow(clippy::too_many_arguments)]
+fn glGetActiveAttrib(
+    env: &mut Environment,
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    len: MutPtr<GLsizei>,
+    size: MutPtr<GLint>,
+    type_: MutPtr<GLenum>,
+    name: MutPtr<u8>,
+) {
+    let get = |gles: &mut dyn GLES, p, i| unsafe { gles.GetActiveAttrib(p, i) };
+    get_active(env, get, program, index, buf_size, len, size, type_, name)
+}
+#[allow(clippy::too_many_arguments)]
+fn glGetActiveUniform(
+    env: &mut Environment,
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    len: MutPtr<GLsizei>,
+    size: MutPtr<GLint>,
+    type_: MutPtr<GLenum>,
+    name: MutPtr<u8>,
+) {
+    let get = |gles: &mut dyn GLES, p, i| unsafe { gles.GetActiveUniform(p, i) };
+    get_active(env, get, program, index, buf_size, len, size, type_, name)
+}
+fn glUniformMatrix3fv(
+    env: &mut Environment,
+    location: GLint,
+    count: GLsizei,
+    transpose: GLboolean,
+    value: ConstPtr<GLfloat>,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 9) as GuestUSize);
+        gles.UniformMatrix3fv(location, count, transpose, value)
+    })
+}
+fn glUniformMatrix4fv(
+    env: &mut Environment,
+    location: GLint,
+    count: GLsizei,
+    transpose: GLboolean,
+    value: ConstPtr<GLfloat>,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let value = mem.ptr_at(value, (count.max(0) * 16) as GuestUSize);
+        gles.UniformMatrix4fv(location, count, transpose, value)
+    })
+}
+fn glEnableVertexAttribArray(env: &mut Environment, index: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.EnableVertexAttribArray(index)
+    })
+}
+fn glDisableVertexAttribArray(env: &mut Environment, index: GLuint) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.DisableVertexAttribArray(index)
+    })
+}
+fn glVertexAttrib4f(
+    env: &mut Environment,
+    index: GLuint,
+    x: GLfloat,
+    y: GLfloat,
+    z: GLfloat,
+    w: GLfloat,
+) {
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.VertexAttrib4f(index, x, y, z, w)
+    })
+}
+fn glVertexAttribPointer(
+    env: &mut Environment,
+    index: GLuint,
+    size: GLint,
+    type_: GLenum,
+    normalized: GLboolean,
+    stride: GLsizei,
+    pointer: ConstVoidPtr,
+) {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        let pointer =
+            translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
+        gles.VertexAttribPointer(index, size, type_, normalized, stride, pointer)
+    })
+}
+
+// GL_OES_vertex_array_object
+// Not every host has vertex array objects, and gles1_on_gl2 keeps some
+// array state itself, so they are done here: binding one saves the client
+// array state into the one bound before and loads the new one's.
+
+/// An array, then its size, type, stride, pointer and buffer binding.
+type VaoArrayEnums = (GLenum, Option<GLenum>, GLenum, GLenum, GLenum, GLenum);
+/// The arrays a vertex array object holds, with their `glGet` enums.
+const VAO_ARRAYS: &[VaoArrayEnums] = &[
+    (
+        gles11::VERTEX_ARRAY,
+        Some(gles11::VERTEX_ARRAY_SIZE),
+        gles11::VERTEX_ARRAY_TYPE,
+        gles11::VERTEX_ARRAY_STRIDE,
+        gles11::VERTEX_ARRAY_POINTER,
+        gles11::VERTEX_ARRAY_BUFFER_BINDING,
+    ),
+    (
+        gles11::NORMAL_ARRAY,
+        None,
+        gles11::NORMAL_ARRAY_TYPE,
+        gles11::NORMAL_ARRAY_STRIDE,
+        gles11::NORMAL_ARRAY_POINTER,
+        gles11::NORMAL_ARRAY_BUFFER_BINDING,
+    ),
+    (
+        gles11::COLOR_ARRAY,
+        Some(gles11::COLOR_ARRAY_SIZE),
+        gles11::COLOR_ARRAY_TYPE,
+        gles11::COLOR_ARRAY_STRIDE,
+        gles11::COLOR_ARRAY_POINTER,
+        gles11::COLOR_ARRAY_BUFFER_BINDING,
+    ),
+    // Once per texture unit.
+    (
+        gles11::TEXTURE_COORD_ARRAY,
+        Some(gles11::TEXTURE_COORD_ARRAY_SIZE),
+        gles11::TEXTURE_COORD_ARRAY_TYPE,
+        gles11::TEXTURE_COORD_ARRAY_STRIDE,
+        gles11::TEXTURE_COORD_ARRAY_POINTER,
+        gles11::TEXTURE_COORD_ARRAY_BUFFER_BINDING,
+    ),
+];
+
+#[derive(Clone)]
+struct VertexArrayState {
+    enabled: bool,
+    size: GLint,
+    type_: GLenum,
+    /// Only for ES 2.0's generic vertex attributes.
+    normalized: bool,
+    stride: GLsizei,
+    /// Host pointer, or offset into `buffer`.
+    pointer: *const GLvoid,
+    buffer: GLuint,
+}
+impl Default for VertexArrayState {
+    fn default() -> Self {
+        VertexArrayState {
+            enabled: false,
+            size: 4,
+            type_: gles11::FLOAT,
+            normalized: false,
+            stride: 0,
+            pointer: std::ptr::null(),
+            buffer: 0,
+        }
+    }
+}
+
+/// A vertex array object: the arrays in `VAO_ARRAYS` order (texture
+/// coordinates for each unit last), or in ES 2.0 the generic vertex
+/// attributes, then the element array buffer.
+#[derive(Clone, Default)]
+struct VertexArrayObject {
+    arrays: Vec<VertexArrayState>,
+    element_buffer: GLuint,
+}
+
+/// One context's vertex array objects.
+#[derive(Default)]
+pub struct VertexArrays {
+    /// `None` for names generated but not yet bound.
+    objects: std::collections::HashMap<GLuint, Option<VertexArrayObject>>,
+    next_name: GLuint,
+    bound: GLuint,
+}
+
+fn current_ctx_host_object(env: &mut Environment) -> &mut EAGLContextHostObject {
+    let current_ctx = env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+        .unwrap();
+    env.objc.borrow_mut::<EAGLContextHostObject>(current_ctx)
+}
+
+fn current_vertex_arrays(env: &mut Environment) -> &mut VertexArrays {
+    &mut current_ctx_host_object(env).vertex_arrays
+}
+
+fn texture_units(gles: &mut dyn GLES) -> GLuint {
+    let mut units = 0;
+    unsafe { gles.GetIntegerv(gles11::MAX_TEXTURE_UNITS, &mut units) };
+    units.try_into().unwrap()
+}
+
+unsafe fn save_vertex_array_object(gles: &mut dyn GLES, es2: bool) -> VertexArrayObject {
+    if es2 {
+        return save_es2_vertex_array_object(gles);
+    }
+    let mut client_active_texture = 0;
+    gles.GetIntegerv(gles11::CLIENT_ACTIVE_TEXTURE, &mut client_active_texture);
+    let mut arrays = Vec::new();
+    let texture_units = texture_units(gles);
+    let (others, tex_coords) = VAO_ARRAYS.split_at(3);
+    let tex_coords = (0..texture_units).map(|unit| (Some(unit), &tex_coords[0]));
+    for (unit, &(array, size, type_, stride, pointer, buffer)) in
+        others.iter().map(|a| (None, a)).chain(tex_coords)
+    {
+        if let Some(unit) = unit {
+            gles.ClientActiveTexture(gles11::TEXTURE0 + unit);
+        }
+        let get = |gles: &mut dyn GLES, pname| {
+            let mut value = 0;
+            gles.GetIntegerv(pname, &mut value);
+            value
+        };
+        let mut state = VertexArrayState {
+            enabled: gles.IsEnabled(array) != 0,
+            size: size.map_or(3, |size| get(gles, size)),
+            type_: get(gles, type_) as GLenum,
+            normalized: false,
+            stride: get(gles, stride),
+            pointer: std::ptr::null(),
+            buffer: get(gles, buffer) as GLuint,
+        };
+        gles.GetPointerv(pointer, &mut state.pointer);
+        arrays.push(state);
+    }
+    gles.ClientActiveTexture(client_active_texture as GLenum);
+    let mut element_buffer = 0;
+    gles.GetIntegerv(gles11::ELEMENT_ARRAY_BUFFER_BINDING, &mut element_buffer);
+    VertexArrayObject {
+        arrays,
+        element_buffer: element_buffer as GLuint,
+    }
+}
+
+unsafe fn load_vertex_array_object(gles: &mut dyn GLES, vao: &VertexArrayObject, es2: bool) {
+    if es2 {
+        return load_es2_vertex_array_object(gles, vao);
+    }
+    let mut client_active_texture = 0;
+    gles.GetIntegerv(gles11::CLIENT_ACTIVE_TEXTURE, &mut client_active_texture);
+    let mut array_buffer = 0;
+    gles.GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut array_buffer);
+    let texture_units = texture_units(gles);
+    let default = VertexArrayState::default();
+    for i in 0..(3 + texture_units as usize) {
+        let state = vao.arrays.get(i).unwrap_or(&default);
+        let array = VAO_ARRAYS[i.min(3)].0;
+        gles.BindBuffer(gles11::ARRAY_BUFFER, state.buffer);
+        let &VertexArrayState {
+            size,
+            type_,
+            stride,
+            pointer,
+            ..
+        } = state;
+        match array {
+            gles11::VERTEX_ARRAY => gles.VertexPointer(size, type_, stride, pointer),
+            gles11::NORMAL_ARRAY => gles.NormalPointer(type_, stride, pointer),
+            gles11::COLOR_ARRAY => gles.ColorPointer(size, type_, stride, pointer),
+            _ => {
+                gles.ClientActiveTexture(gles11::TEXTURE0 + (i - 3) as GLenum);
+                gles.TexCoordPointer(size, type_, stride, pointer)
+            }
+        }
+        if state.enabled {
+            gles.EnableClientState(array);
+        } else {
+            gles.DisableClientState(array);
+        }
+    }
+    gles.ClientActiveTexture(client_active_texture as GLenum);
+    gles.BindBuffer(gles11::ARRAY_BUFFER, array_buffer as GLuint);
+    gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, vao.element_buffer);
+}
+
+fn vertex_attribs(gles: &mut dyn GLES) -> GLuint {
+    let mut count = 0;
+    unsafe { gles.GetIntegerv(gles20::MAX_VERTEX_ATTRIBS, &mut count) };
+    count.try_into().unwrap()
+}
+
+unsafe fn save_es2_vertex_array_object(gles: &mut dyn GLES) -> VertexArrayObject {
+    let mut arrays = Vec::new();
+    for i in 0..vertex_attribs(gles) {
+        let get = |gles: &mut dyn GLES, pname| {
+            let mut value = 0;
+            gles.GetVertexAttribiv(i, pname, &mut value);
+            value
+        };
+        let mut pointer = std::ptr::null_mut();
+        let pname = gles20::VERTEX_ATTRIB_ARRAY_POINTER;
+        gles.GetVertexAttribPointerv(i, pname, &mut pointer);
+        arrays.push(VertexArrayState {
+            enabled: get(gles, gles20::VERTEX_ATTRIB_ARRAY_ENABLED) != 0,
+            size: get(gles, gles20::VERTEX_ATTRIB_ARRAY_SIZE),
+            type_: get(gles, gles20::VERTEX_ATTRIB_ARRAY_TYPE) as GLenum,
+            normalized: get(gles, gles20::VERTEX_ATTRIB_ARRAY_NORMALIZED) != 0,
+            stride: get(gles, gles20::VERTEX_ATTRIB_ARRAY_STRIDE),
+            pointer: pointer.cast_const(),
+            buffer: get(gles, gles20::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) as GLuint,
+        });
+    }
+    let mut element_buffer = 0;
+    gles.GetIntegerv(gles20::ELEMENT_ARRAY_BUFFER_BINDING, &mut element_buffer);
+    VertexArrayObject {
+        arrays,
+        element_buffer: element_buffer as GLuint,
+    }
+}
+
+unsafe fn load_es2_vertex_array_object(gles: &mut dyn GLES, vao: &VertexArrayObject) {
+    let mut array_buffer = 0;
+    gles.GetIntegerv(gles20::ARRAY_BUFFER_BINDING, &mut array_buffer);
+    let default = VertexArrayState::default();
+    for i in 0..vertex_attribs(gles) {
+        let state = vao.arrays.get(i as usize).unwrap_or(&default);
+        gles.BindBuffer(gles20::ARRAY_BUFFER, state.buffer);
+        let &VertexArrayState {
+            size,
+            type_,
+            normalized,
+            stride,
+            pointer,
+            ..
+        } = state;
+        gles.VertexAttribPointer(i, size, type_, normalized.into(), stride, pointer);
+        if state.enabled {
+            gles.EnableVertexAttribArray(i);
+        } else {
+            gles.DisableVertexAttribArray(i);
+        }
+    }
+    gles.BindBuffer(gles20::ARRAY_BUFFER, array_buffer as GLuint);
+    gles.BindBuffer(gles20::ELEMENT_ARRAY_BUFFER, vao.element_buffer);
+}
+
+fn glGenVertexArraysOES(env: &mut Environment, n: GLsizei, arrays: MutPtr<GLuint>) {
+    let n: GuestUSize = n.try_into().unwrap();
+    for i in 0..n {
+        let vertex_arrays = current_vertex_arrays(env);
+        vertex_arrays.next_name += 1;
+        let name = vertex_arrays.next_name;
+        vertex_arrays.objects.insert(name, None);
+        env.mem.write(arrays + i, name);
+    }
+}
+
+fn glBindVertexArrayOES(env: &mut Environment, array: GLuint) {
+    let vertex_arrays = current_vertex_arrays(env);
+    let old = vertex_arrays.bound;
+    if old == array {
+        return;
+    }
+    if array != 0 && !vertex_arrays.objects.contains_key(&array) {
+        log!("Warning: glBindVertexArrayOES({}): not generated", array);
+        return; // GL_INVALID_OPERATION on iOS
+    }
+    let new = vertex_arrays
+        .objects
+        .get(&array)
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    let es2 = is_es2(env);
+    let saved = with_ctx_and_mem(env, |gles, _mem| unsafe {
+        let saved = save_vertex_array_object(gles, es2);
+        load_vertex_array_object(gles, &new, es2);
+        Some(saved)
+    });
+    let Some(saved) = saved else {
+        return; // no context
+    };
+    let vertex_arrays = current_vertex_arrays(env);
+    // A deleted object's state isn't kept.
+    if old == 0 || vertex_arrays.objects.contains_key(&old) {
+        vertex_arrays.objects.insert(old, Some(saved));
+    }
+    vertex_arrays.objects.insert(array, Some(new));
+    vertex_arrays.bound = array;
+}
+
+fn glDeleteVertexArraysOES(env: &mut Environment, n: GLsizei, arrays: ConstPtr<GLuint>) {
+    let n: GuestUSize = n.try_into().unwrap();
+    for i in 0..n {
+        let array = env.mem.read(arrays + i);
+        if array == 0 {
+            continue;
+        }
+        if current_vertex_arrays(env).bound == array {
+            glBindVertexArrayOES(env, 0);
+        }
+        current_vertex_arrays(env).objects.remove(&array);
+    }
+}
+
+fn glIsVertexArrayOES(env: &mut Environment, array: GLuint) -> GLboolean {
+    let vertex_arrays = current_vertex_arrays(env);
+    // Only once bound, as for other GL objects.
+    matches!(vertex_arrays.objects.get(&array), Some(Some(_))).into()
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     // Generic state manipulation
     export_c_func!(glGetError()),
@@ -1499,6 +2583,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glGetIntegerv(_, _)),
     export_c_func!(glGetPointerv(_, _)),
     export_c_func!(glGetTexEnviv(_, _, _)),
+    export_c_func!(glGetTexParameteriv(_, _, _)),
+    export_c_func!(glGetTexParameterfv(_, _, _)),
     export_c_func!(glGetTexEnvfv(_, _, _)),
     export_c_func!(glHint(_, _)),
     export_c_func!(glFinish()),
@@ -1558,6 +2644,10 @@ pub const FUNCTIONS: FunctionExports = &[
     // Buffers
     export_c_func!(glIsBuffer(_)),
     export_c_func!(glGenBuffers(_, _)),
+    export_c_func!(glGenVertexArraysOES(_, _)),
+    export_c_func!(glBindVertexArrayOES(_)),
+    export_c_func!(glDeleteVertexArraysOES(_, _)),
+    export_c_func!(glIsVertexArrayOES(_)),
     export_c_func!(glDeleteBuffers(_, _)),
     export_c_func!(glBindBuffer(_, _)),
     export_c_func!(glBufferData(_, _, _, _)),
@@ -1573,9 +2663,58 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glNormalPointer(_, _, _)),
     export_c_func!(glTexCoordPointer(_, _, _, _)),
     export_c_func!(glVertexPointer(_, _, _, _)),
+    export_c_func!(glPointSizePointerOES(_, _, _)),
+    export_c_func!(glCurrentPaletteMatrixOES(_)),
+    export_c_func!(glLoadPaletteFromModelViewMatrixOES()),
+    export_c_func!(glMatrixIndexPointerOES(_, _, _, _)),
+    export_c_func!(glWeightPointerOES(_, _, _, _)),
     // Drawing
     export_c_func!(glDrawArrays(_, _, _)),
     export_c_func!(glDrawElements(_, _, _, _)),
+    // OpenGL ES 2.0
+    export_c_func!(glCreateShader(_)),
+    export_c_func!(glShaderSource(_, _, _, _)),
+    export_c_func!(glCompileShader(_)),
+    export_c_func!(glDeleteShader(_)),
+    export_c_func!(glCreateProgram()),
+    export_c_func!(glAttachShader(_, _)),
+    export_c_func!(glDetachShader(_, _)),
+    export_c_func!(glLinkProgram(_)),
+    export_c_func!(glUseProgram(_)),
+    export_c_func!(glDeleteProgram(_)),
+    export_c_func!(glGetAttribLocation(_, _)),
+    export_c_func!(glGetUniformLocation(_, _)),
+    export_c_func!(glUniform1i(_, _)),
+    export_c_func!(glUniform4f(_, _, _, _, _)),
+    export_c_func!(glUniform1f(_, _)),
+    export_c_func!(glUniform1fv(_, _, _)),
+    export_c_func!(glUniform1iv(_, _, _)),
+    export_c_func!(glUniform2iv(_, _, _)),
+    export_c_func!(glUniform3iv(_, _, _)),
+    export_c_func!(glUniform4iv(_, _, _)),
+    export_c_func!(glUniform2fv(_, _, _)),
+    export_c_func!(glUniform3fv(_, _, _)),
+    export_c_func!(glUniform4fv(_, _, _)),
+    export_c_func!(glBindAttribLocation(_, _, _)),
+    export_c_func!(glBlendColor(_, _, _, _)),
+    export_c_func!(glBlendFuncSeparate(_, _, _, _)),
+    export_c_func!(glBlendEquation(_)),
+    export_c_func!(glBlendEquationSeparate(_, _)),
+    export_c_func!(glStencilFuncSeparate(_, _, _, _)),
+    export_c_func!(glStencilOpSeparate(_, _, _, _)),
+    export_c_func!(glGetShaderiv(_, _, _)),
+    export_c_func!(glGetProgramiv(_, _, _)),
+    export_c_func!(glGetShaderInfoLog(_, _, _, _)),
+    export_c_func!(glGetProgramInfoLog(_, _, _, _)),
+    export_c_func!(glGetShaderSource(_, _, _, _)),
+    export_c_func!(glGetActiveAttrib(_, _, _, _, _, _, _)),
+    export_c_func!(glGetActiveUniform(_, _, _, _, _, _, _)),
+    export_c_func!(glUniformMatrix3fv(_, _, _, _)),
+    export_c_func!(glUniformMatrix4fv(_, _, _, _)),
+    export_c_func!(glEnableVertexAttribArray(_)),
+    export_c_func!(glDisableVertexAttribArray(_)),
+    export_c_func!(glVertexAttrib4f(_, _, _, _, _)),
+    export_c_func!(glVertexAttribPointer(_, _, _, _, _, _)),
     // Clearing
     export_c_func!(glClear(_)),
     export_c_func!(glClearColor(_, _, _, _)),
@@ -1619,6 +2758,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glTexImage2D(_, _, _, _, _, _, _, _, _)),
     export_c_func!(glTexSubImage2D(_, _, _, _, _, _, _, _, _)),
     export_c_func!(glCompressedTexImage2D(_, _, _, _, _, _, _, _)),
+    export_c_func!(glCompressedTexSubImage2D(_, _, _, _, _, _, _, _, _)),
     export_c_func!(glCopyTexImage2D(_, _, _, _, _, _, _, _)),
     export_c_func!(glCopyTexSubImage2D(_, _, _, _, _, _, _, _)),
     export_c_func!(glTexEnvf(_, _, _)),
@@ -1646,21 +2786,117 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glDeleteRenderbuffersOES(_, _)),
     export_c_func!(glDiscardFramebufferEXT(_, _, _)),
     export_c_func!(glGenerateMipmapOES(_)),
+    export_c_func!(glRenderbufferStorageMultisampleAPPLE(_, _, _, _, _)),
+    export_c_func!(glResolveMultisampleFramebufferAPPLE()),
     export_c_func!(glGetBufferParameteriv(_, _, _)),
     export_c_func!(glMapBufferOES(_, _)),
     export_c_func!(glUnmapBufferOES(_)),
+    // The same, by OpenGL ES 2.0's names
+    export_c_func!(glGenFramebuffers(_, _)),
+    export_c_func!(glGenRenderbuffers(_, _)),
+    export_c_func!(glIsFramebuffer(_)),
+    export_c_func!(glIsRenderbuffer(_)),
+    export_c_func!(glBindFramebuffer(_, _)),
+    export_c_func!(glBindRenderbuffer(_, _)),
+    export_c_func!(glRenderbufferStorage(_, _, _, _)),
+    export_c_func!(glFramebufferRenderbuffer(_, _, _, _)),
+    export_c_func!(glFramebufferTexture2D(_, _, _, _, _)),
+    export_c_func!(glGetFramebufferAttachmentParameteriv(_, _, _, _)),
+    export_c_func!(glGetRenderbufferParameteriv(_, _, _)),
+    export_c_func!(glCheckFramebufferStatus(_)),
+    export_c_func!(glDeleteFramebuffers(_, _)),
+    export_c_func!(glDeleteRenderbuffers(_, _)),
+    export_c_func!(glGenerateMipmap(_)),
 ];
+
+// OpenGL ES 2.0's names for OES_framebuffer_object's functions. iPhone OS
+// accepts them in OpenGL ES 1.1 contexts too, and some games use them.
+fn glGenFramebuffers(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<GLuint>) {
+    glGenFramebuffersOES(env, n, framebuffers)
+}
+fn glGenRenderbuffers(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
+    glGenRenderbuffersOES(env, n, renderbuffers)
+}
+fn glIsFramebuffer(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
+    glIsFramebufferOES(env, framebuffer)
+}
+fn glIsRenderbuffer(env: &mut Environment, renderbuffer: GLuint) -> GLboolean {
+    glIsRenderbufferOES(env, renderbuffer)
+}
+fn glBindFramebuffer(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    glBindFramebufferOES(env, target, framebuffer)
+}
+fn glBindRenderbuffer(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
+    glBindRenderbufferOES(env, target, renderbuffer)
+}
+fn glRenderbufferStorage(
+    env: &mut Environment,
+    target: GLenum,
+    internalformat: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+) {
+    glRenderbufferStorageOES(env, target, internalformat, width, height)
+}
+fn glFramebufferRenderbuffer(
+    env: &mut Environment,
+    target: GLenum,
+    attachment: GLenum,
+    renderbuffertarget: GLenum,
+    renderbuffer: GLuint,
+) {
+    glFramebufferRenderbufferOES(env, target, attachment, renderbuffertarget, renderbuffer)
+}
+fn glFramebufferTexture2D(
+    env: &mut Environment,
+    target: GLenum,
+    attachment: GLenum,
+    textarget: GLenum,
+    texture: GLuint,
+    level: i32,
+) {
+    glFramebufferTexture2DOES(env, target, attachment, textarget, texture, level)
+}
+fn glGetFramebufferAttachmentParameteriv(
+    env: &mut Environment,
+    target: GLenum,
+    attachment: GLenum,
+    pname: GLenum,
+    params: MutPtr<GLint>,
+) {
+    glGetFramebufferAttachmentParameterivOES(env, target, attachment, pname, params)
+}
+fn glGetRenderbufferParameteriv(
+    env: &mut Environment,
+    target: GLenum,
+    pname: GLenum,
+    params: MutPtr<GLint>,
+) {
+    glGetRenderbufferParameterivOES(env, target, pname, params)
+}
+fn glCheckFramebufferStatus(env: &mut Environment, target: GLenum) -> GLenum {
+    glCheckFramebufferStatusOES(env, target)
+}
+fn glDeleteFramebuffers(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
+    glDeleteFramebuffersOES(env, n, framebuffers)
+}
+fn glDeleteRenderbuffers(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
+    glDeleteRenderbuffersOES(env, n, renderbuffers)
+}
+fn glGenerateMipmap(env: &mut Environment, target: GLenum) {
+    glGenerateMipmapOES(env, target)
+}
 
 fn _get_currently_bound_buffer_object_name(env: &mut Environment, target: GLenum) -> GLuint {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         let pname = match target {
-            ARRAY_BUFFER => VERTEX_ARRAY_BUFFER_BINDING,
+            ARRAY_BUFFER => gles11::ARRAY_BUFFER_BINDING,
             ELEMENT_ARRAY_BUFFER => ELEMENT_ARRAY_BUFFER_BINDING,
             _ => panic!(),
         };
-        let currently_bound_buffer_name: GLuint = 0;
-        gles.GetIntegerv(pname, &mut (currently_bound_buffer_name as GLint));
-        currently_bound_buffer_name
+        let mut currently_bound_buffer_name: GLint = 0;
+        gles.GetIntegerv(pname, &mut currently_bound_buffer_name);
+        currently_bound_buffer_name as GLuint
     })
 }
 

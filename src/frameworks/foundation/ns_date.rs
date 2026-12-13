@@ -5,8 +5,8 @@
  */
 //! `NSDate`.
 
-use super::ns_string::{from_rust_ordering, from_rust_string};
-use super::{NSComparisonResult, NSTimeInterval};
+use super::ns_string::{from_rust_ordering, from_rust_string, to_rust_string};
+use super::{NSComparisonResult, NSInteger, NSTimeInterval};
 use crate::frameworks::core_foundation::time::{
     apple_epoch, CFAbsoluteTimeGetGregorianDate, SECS_FROM_UNIX_TO_APPLE_EPOCHS,
 };
@@ -17,8 +17,8 @@ use crate::objc::{
 
 use crate::frameworks::foundation::ns_keyed_archiver::get_value_to_encode_for_current_key;
 use crate::frameworks::foundation::ns_keyed_unarchiver::decode_current_date;
-use std::ops::{Add, Sub};
-use std::time::{Duration, SystemTime};
+use crate::libc::time::{timestamp_to_calendar_date, tm};
+use std::time::SystemTime;
 
 #[derive(Default)]
 pub(super) struct NSDateHostObject {
@@ -161,11 +161,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSTimeInterval)timeIntervalSinceDate:(id)anotherDate {
-    assert!(!anotherDate.is_null());
-    let host_object = env.objc.borrow::<NSDateHostObject>(this);
-    let another_date_host_object = env.objc.borrow::<NSDateHostObject>(anotherDate);
-    let result =  host_object.time_interval-another_date_host_object.time_interval;
-    log_dbg!("[(NSDate*){:?} ({:?}s) timeIntervalSinceDate:{:?} ({:?}s)] => {}", this, host_object.time_interval, anotherDate, another_date_host_object.time_interval, result);
+    // A message, as on iOS: nil gives 0, so the interval since 2001.
+    let other: NSTimeInterval = msg![env; anotherDate timeIntervalSinceReferenceDate];
+    let time_interval = env.objc.borrow::<NSDateHostObject>(this).time_interval;
+    let result = time_interval - other;
+    log_dbg!("[(NSDate*){:?} ({:?}s) timeIntervalSinceDate:{:?} ({:?}s)] => {}", this, time_interval, anotherDate, other, result);
     result
 }
 
@@ -183,16 +183,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSTimeInterval)timeIntervalSince1970 {
+    // Dates before 1970 are negative.
     let time_interval = env.objc.borrow::<NSDateHostObject>(this).time_interval;
-    let new_time = if time_interval >= 0.0 {
-        apple_epoch().add(Duration::from_secs_f64(time_interval))
-    } else {
-        apple_epoch().sub(Duration::from_secs_f64(-time_interval))
-    };
-    new_time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
+    time_interval + SECS_FROM_UNIX_TO_APPLE_EPOCHS as f64
 }
 
 - (id)addTimeInterval:(NSTimeInterval)seconds {
@@ -206,6 +199,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = env.objc.borrow::<NSDateHostObject>(this);
     let another_date_host_object = env.objc.borrow::<NSDateHostObject>(anotherDate);
     from_rust_ordering(host_object.time_interval.total_cmp(&another_date_host_object.time_interval))
+}
+
+// Of two equal dates, the receiver.
+- (id)earlierDate:(id)anotherDate { // NSDate *
+    let this_time: NSTimeInterval = msg![env; this timeIntervalSinceReferenceDate];
+    let other_time: NSTimeInterval = msg![env; anotherDate timeIntervalSinceReferenceDate];
+    if other_time < this_time { anotherDate } else { this }
+}
+- (id)laterDate:(id)anotherDate { // NSDate *
+    let this_time: NSTimeInterval = msg![env; this timeIntervalSinceReferenceDate];
+    let other_time: NSTimeInterval = msg![env; anotherDate timeIntervalSinceReferenceDate];
+    if other_time > this_time { anotherDate } else { this }
+}
+- (bool)isEqualToDate:(id)anotherDate { // NSDate *
+    if anotherDate == nil {
+        return false;
+    }
+    let this_time: NSTimeInterval = msg![env; this timeIntervalSinceReferenceDate];
+    let other_time: NSTimeInterval = msg![env; anotherDate timeIntervalSinceReferenceDate];
+    this_time == other_time
 }
 
 // NSCopying implementation
@@ -233,6 +246,127 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, desc_string)
 }
 
+- (id)descriptionWithCalendarFormat:(id)format // NSString*
+                           timeZone:(id)time_zone // NSTimeZone*
+                             locale:(id)_locale { // NSDictionary*
+    // TODO: locales (names are always English)
+    let time_zone = if time_zone == nil {
+        msg_class![env; NSTimeZone defaultTimeZone]
+    } else {
+        time_zone
+    };
+    let offset: NSInteger = msg![env; time_zone secondsFromGMTForDate:this];
+    let abbreviation: id = msg![env; time_zone abbreviationForDate:this];
+    let abbreviation = to_rust_string(env, abbreviation).into_owned();
+    let since_1970: NSTimeInterval = msg![env; this timeIntervalSince1970];
+    let local = since_1970 + offset as f64;
+    let date = timestamp_to_calendar_date(local.floor() as i64);
+    let millis = (local.rem_euclid(1.0) * 1000.0) as i32;
+    let format = to_rust_string(env, format).into_owned();
+    let mut res = String::new();
+    calendar_format(&mut res, &format, &date, millis, offset, &abbreviation);
+    let res = from_rust_string(env, res);
+    autorelease(env, res)
+}
+
 @end
 
 };
+
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Expands NSCalendarDate's `%` specifiers, as used by
+/// `descriptionWithCalendarFormat:timeZone:locale:`.
+fn calendar_format(
+    res: &mut String,
+    format: &str,
+    date: &tm,
+    millis: i32,
+    offset: NSInteger,
+    abbreviation: &str,
+) {
+    // A copy, as `tm` is packed.
+    let tm {
+        tm_sec,
+        tm_min,
+        tm_hour,
+        tm_mday,
+        tm_mon,
+        tm_year,
+        tm_wday,
+        tm_yday,
+        ..
+    } = *date;
+    let year = tm_year + 1900;
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            res.push(c);
+            continue;
+        }
+        let hour12 = match tm_hour % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        let weekday = WEEKDAYS[tm_wday as usize];
+        let month = MONTHS[tm_mon as usize];
+        let part = match chars.next() {
+            Some('%') => "%".to_string(),
+            Some('a') => weekday[..3].to_string(),
+            Some('A') => weekday.to_string(),
+            Some('b') => month[..3].to_string(),
+            Some('B') => month.to_string(),
+            Some('c') => {
+                // The default locale's time, then date.
+                let mut both = String::new();
+                calendar_format(&mut both, "%X %x", date, millis, offset, abbreviation);
+                both
+            }
+            Some('d') => format!("{:02}", tm_mday),
+            Some('e') => format!("{}", tm_mday),
+            Some('F') => format!("{:03}", millis),
+            Some('H') => format!("{:02}", tm_hour),
+            Some('I') => format!("{:02}", hour12),
+            Some('j') => format!("{:03}", tm_yday + 1),
+            Some('m') => format!("{:02}", tm_mon + 1),
+            Some('M') => format!("{:02}", tm_min),
+            Some('p') => if tm_hour < 12 { "AM" } else { "PM" }.to_string(),
+            Some('S') => format!("{:02}", tm_sec),
+            Some('w') => format!("{}", tm_wday),
+            Some('x') => format!("{:02}/{:02}/{:02}", tm_mon + 1, tm_mday, year % 100,),
+            Some('X') => format!("{:02}:{:02}:{:02}", tm_hour, tm_min, tm_sec),
+            Some('y') => format!("{:02}", year % 100),
+            Some('Y') => format!("{}", year),
+            Some('Z') => abbreviation.to_string(),
+            Some('z') => {
+                let sign = if offset < 0 { '-' } else { '+' };
+                let offset = offset.abs() / 60;
+                format!("{}{:02}{:02}", sign, offset / 60, offset % 60)
+            }
+            other => unimplemented!("calendar format specifier {:?}", other),
+        };
+        res.push_str(&part);
+    }
+}

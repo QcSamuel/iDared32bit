@@ -205,6 +205,8 @@ pub enum BatteryState {
 pub enum GLVersion {
     /// OpenGL ES 1.1
     GLES11,
+    /// OpenGL ES 2.0
+    GLES20,
     /// OpenGL 2.1 compatibility profile
     GL21Compat,
 }
@@ -1455,6 +1457,10 @@ impl Window {
                 attr.set_context_version(1, 1);
                 attr.set_context_profile(sdl2::video::GLProfile::GLES);
             }
+            GLVersion::GLES20 => {
+                attr.set_context_version(2, 0);
+                attr.set_context_profile(sdl2::video::GLProfile::GLES);
+            }
             GLVersion::GL21Compat => {
                 attr.set_context_version(2, 1);
                 attr.set_context_profile(sdl2::video::GLProfile::Compatibility);
@@ -1627,18 +1633,36 @@ impl Window {
     /// FBO/renderbuffer, and framebuffer objects are never shared between
     /// contexts, so the composite must be drawn into *this* framebuffer for
     /// SDL's `swapBuffers` (which presents the current context's view
-    /// renderbuffer) to show it. SDL reports the framebuffer of whichever view
-    /// is currently attached to the window, and making the internal context
-    /// current is what attaches its view — so this makes the internal context
-    /// current first, then reads the value. On desktop GL there is no such
+    /// renderbuffer) to show it. This makes the internal context current,
+    /// then asks its view. On desktop GL there is no such
     /// per-view framebuffer and 0 is the genuine default framebuffer.
     pub fn internal_ctx_default_framebuffer(&mut self) -> u32 {
         #[cfg(target_os = "ios")]
         {
-            // Attach the internal context's view (drops immediately; the SDL
-            // context stays current afterwards).
+            use std::os::raw::{c_char, c_void};
+
+            #[link(name = "objc")]
+            extern "C" {
+                fn sel_registerName(name: *const c_char) -> *mut c_void;
+                fn objc_msgSend();
+            }
+
+            // Drops immediately; the SDL context stays current afterwards.
             let _ = self.make_internal_gl_ctx_current();
-            self.get_sys_wm_info_ios().framebuffer
+            // SDL reports the on-screen view's framebuffer, which may be an
+            // app context's (a view only goes on screen when it swaps), so
+            // ask the current context's own view.
+            type Id = *mut c_void;
+            unsafe {
+                let send_id: unsafe extern "C" fn(Id, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let send_u32: unsafe extern "C" fn(Id, Id) -> u32 =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let sel = |name: &[u8]| sel_registerName(name.as_ptr() as *const _);
+                let context = sdl2_sys::SDL_GL_GetCurrentContext() as Id;
+                let view = send_id(context, sel(b"sdlView\0"));
+                send_u32(view, sel(b"drawableFramebuffer\0"))
+            }
         }
         #[cfg(not(target_os = "ios"))]
         0
@@ -1885,6 +1909,25 @@ impl Window {
             self.screen_scale = scale;
             self.screen_safe_insets = (top * scale, left * scale, bottom * scale, right * scale);
         }
+    }
+
+    /// Where a point on the app's screen (in its unrotated points) is in the
+    /// window, in the window's points: the inverse of how touches are mapped.
+    pub fn app_point_to_window(&self, (in_x, in_y): (f32, f32)) -> (f32, f32) {
+        let (in_w, in_h) = self.size_unrotated_unscaled();
+        let x = in_x / in_w as f32 - 0.5;
+        let y = in_y / in_h as f32 - 0.5;
+        let [x, y] = self.rotation_matrix().transform([x, y]);
+        let (vx, vy, vw, vh) = self.viewport();
+        let pixels_per_point = if !self.fullscreen && !Self::rotatable_fullscreen() {
+            1.0
+        } else {
+            self.pixels_per_point()
+        };
+        (
+            ((x + 0.5) * vw as f32 + vx as f32) / pixels_per_point,
+            ((y + 0.5) * vh as f32 + vy as f32) / pixels_per_point,
+        )
     }
 
     /// Special offset to add to y co-ordinates, only when drawing to screen.
@@ -2182,6 +2225,10 @@ pub static START_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new
 pub static RETURN_TO_APP_PICKER_AFTER_ERROR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Set when a game crashed for lack of OpenGL ES 2.0.
+pub static RELAUNCH_WITH_GLES2: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Show an SDL messagebox for an error (typically after a panic).
 ///
 /// The window argument allows for passing in the parent window for the
@@ -2190,11 +2237,12 @@ pub fn show_error_messagebox(window: Option<&Window>, error_message: &str) {
     let error_message = &crate::log::public_names(error_message.to_string());
     // Its crash is most likely just a result of that, so say so instead.
     let gles2_refused = &crate::frameworks::opengles::GLES2_REFUSED;
-    let error_message = if gles2_refused.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        "This game requires OpenGL ES 2.0, which is not supported yet"
-    } else {
-        error_message
-    };
+    if gles2_refused.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        // It's run again with OpenGL ES 2.0 instead.
+        RELAUNCH_WITH_GLES2.store(true, std::sync::atomic::Ordering::Relaxed);
+        RETURN_TO_APP_PICKER_AFTER_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     // On iOS, the app picker shows it instead, with an OK button, so the
     // game always returns there.
     if cfg!(target_os = "ios") {
@@ -2281,6 +2329,10 @@ pub fn get_battery_status() -> (i32, BatteryState) {
 }
 
 pub fn get_preferred_language_codes(env: &mut Environment) -> Vec<String> {
+    // Headless, there's no window to run SDL's call from.
+    if env.window.is_none() {
+        return Vec::new();
+    }
     env.on_parent_stack_in_coroutine(|_, _| {
         sdl2::locale::get_preferred_locales()
             .map(|loc| loc.lang)
@@ -2289,6 +2341,10 @@ pub fn get_preferred_language_codes(env: &mut Environment) -> Vec<String> {
 }
 
 pub fn get_preferred_country_codes(env: &mut Environment) -> Vec<String> {
+    // Headless, there's no window to run SDL's call from.
+    if env.window.is_none() {
+        return Vec::new();
+    }
     env.on_parent_stack_in_coroutine(|_, _| {
         sdl2::locale::get_preferred_locales()
             .filter_map(|loc| loc.country)

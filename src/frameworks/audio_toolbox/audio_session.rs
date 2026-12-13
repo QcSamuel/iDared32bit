@@ -23,6 +23,7 @@ const kAudioSessionBadPropertySizeError: OSStatus = fourcc(b"!siz") as _;
 /// Usually a FourCC.
 type AudioSessionPropertyID = u32;
 const kAudioSessionProperty_OtherAudioIsPlaying: AudioSessionPropertyID = fourcc(b"othr");
+const kAudioSessionProperty_AudioInputAvailable: AudioSessionPropertyID = fourcc(b"aiav");
 const kAudioSessionProperty_AudioCategory: AudioSessionPropertyID = fourcc(b"acat");
 const kAudioSessionProperty_CurrentHardwareSampleRate: AudioSessionPropertyID = fourcc(b"chsr");
 const kAudioSessionProperty_CurrentHardwareOutputNumberChannels: AudioSessionPropertyID =
@@ -35,6 +36,8 @@ const kAudioSessionProperty_AudioRoute: AudioSessionPropertyID = fourcc(b"rout")
 // No other app's audio plays inside the emulator, so there's nothing to mix.
 const kAudioSessionProperty_OverrideCategoryMixWithOthers: AudioSessionPropertyID = fourcc(b"cmix");
 
+/// Lowers other apps' audio, so there's nothing to do for it here.
+const kAudioSessionProperty_OtherMixableAudioShouldDuck: AudioSessionPropertyID = fourcc(b"duck");
 const kAudioSessionCategory_SoloAmbientSound: u32 = fourcc(b"solo");
 const kAudioSessionProperty_CurrentHardwareIOBufferDuration: u32 = fourcc(b"chbd");
 
@@ -109,6 +112,11 @@ fn AudioSessionGetProperty(
             let value: u32 = 0;
             env.mem.write(out_data.cast(), value);
         }
+        kAudioSessionProperty_AudioInputAvailable => {
+            // No microphone, as on an iPod touch without a headset.
+            let value: u32 = 0;
+            env.mem.write(out_data.cast(), value);
+        }
         kAudioSessionProperty_AudioCategory => {
             let value: u32 = state.audio_session_category;
             env.mem.write(out_data.cast(), value);
@@ -163,6 +171,7 @@ fn AudioSessionSetProperty(
         kAudioSessionProperty_PreferredHardwareIOBufferDuration => guest_size_of::<f32>(),
         kAudioSessionProperty_PreferredHardwareSampleRate => guest_size_of::<f64>(),
         kAudioSessionProperty_OverrideCategoryMixWithOthers => guest_size_of::<u32>(),
+        kAudioSessionProperty_OtherMixableAudioShouldDuck => guest_size_of::<u32>(),
         _ => unimplemented!("Unimplemented property ID: {}", debug_fourcc(in_ID)),
     };
     if in_data_size != required_size {
@@ -238,6 +247,7 @@ fn AudioSessionRemovePropertyListenerWithUserData(
 fn get_audio_session_property_size(in_ID: AudioSessionPropertyID) -> GuestUSize {
     match in_ID {
         kAudioSessionProperty_OtherAudioIsPlaying => guest_size_of::<u32>(),
+        kAudioSessionProperty_AudioInputAvailable => guest_size_of::<u32>(),
         kAudioSessionProperty_AudioCategory => guest_size_of::<u32>(),
         kAudioSessionProperty_CurrentHardwareSampleRate => guest_size_of::<f64>(),
         kAudioSessionProperty_CurrentHardwareOutputNumberChannels => guest_size_of::<u32>(),

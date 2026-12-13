@@ -79,6 +79,9 @@ pub struct Thread {
     /// Address range of this thread's stack, used to check if addresses are in
     /// range while producing a stack trace.
     pub stack: Option<std::ops::RangeInclusive<u32>>,
+    /// The stack was given by the app (`pthread_attr_setstackaddr`), so it
+    /// isn't freed with the thread.
+    stack_from_app: bool,
     /// The guest stack pointer when each nested host-to-guest call began
     /// ([Environment::run_call]), innermost last.
     call_entry_sps: Vec<u32>,
@@ -141,6 +144,12 @@ pub struct Environment {
     pub return_to_app_picker: bool,
     /// When an app being quit is given up on, like iOS's watchdog does.
     pub quit_deadline: Option<Instant>,
+    /// When the main thread last handled UIKit events, for reporting a
+    /// main thread that stops reaching its run loop.
+    pub main_events_at: Option<Instant>,
+    /// Set while threads' coroutines are dropped, so the forced unwinds that
+    /// run through them aren't caught and taken for crashes.
+    pub unwinding_threads: bool,
     pub dump_file: Option<std::fs::File>,
     yielder: *const Yielder<Environment, Environment>,
     // The amount of ticks to run for Some(value), or single-stepping for None.
@@ -332,8 +341,9 @@ impl Environment {
         }
         // A game that says it needs OpenGL ES 2.0 may crash before asking.
         let capabilities = bundle.required_device_capabilities();
-        let needs_gles2 =
-            capabilities.contains(&"opengles-2") || capabilities.contains(&"opengles-3");
+        let needs_gles2 = (capabilities.contains(&"opengles-2")
+            || capabilities.contains(&"opengles-3"))
+            && !options.allow_gles2;
         let gles2_refused = &crate::frameworks::opengles::GLES2_REFUSED;
         gles2_refused.store(needs_gles2, std::sync::atomic::Ordering::Relaxed);
         // If this fails, there's no Environment whose drop would clear it, and
@@ -467,12 +477,16 @@ impl Environment {
 
         // Games that read memory after freeing it, which works on a device
         // because freeing doesn't clear it. (Critter Crunch crashes when a
-        // critter explodes; Hairball when a level starts.)
+        // critter explodes; Hairball when a level starts; Zombie Crisis 3D
+        // when a sound finishes; BackStab when an object messages itself
+        // after [super dealloc].)
         const KEEP_FREED_MEMORY: &[&str] = &[
             "com.ea.spore",
             "com.capybaragames.CritterCrunch",
             "com.go.starwave.CritterCrunch",
             "com.yourcompany.Hairball",
+            "com.kongzhong.zombiec",
+            "com.gameloft.BackStab",
         ];
         let bundle_id = bundle.bundle_identifier();
         let keep_freed_memory = KEEP_FREED_MEMORY.iter().any(|id| bundle_id.starts_with(id));
@@ -491,8 +505,32 @@ impl Environment {
         // This needs the executable's code as it was before linking.
         airplay_sdk::fix_code_hash(&executable, &mut mem);
 
+        // On iOS, libobjc links libstdc++, which throws Objective-C
+        // exceptions (see objc::exceptions). Apps that only link libgcc
+        // (for unwinding) still need it to throw and catch them.
+        let mut dynamic_libraries = executable.dynamic_libraries.clone();
+        let links = |name: &str| dynamic_libraries.iter().any(|d| d.contains(name));
+        if links("/libgcc_s.") && !links("/libstdc++.") {
+            dynamic_libraries.push("/usr/lib/libstdc++.6.dylib".to_string());
+        }
+        // Later SDKs' apps get libgcc's helpers (e.g. ___umodsi3 for `%`)
+        // from libSystem, so give apps importing one we lack libgcc's.
+        let imports_helper = executable
+            .sections
+            .iter()
+            .filter_map(|section| section.dyld_indirect_symbol_info.as_ref())
+            .flat_map(|info| info.indirect_undef_symbols.iter().flatten())
+            .any(|symbol| {
+                symbol.starts_with("___")
+                    && dyld::search_host_dylibs(|d| d.function_exports, symbol).is_none()
+                    && dyld::search_host_dylibs(|d| d.constant_exports, symbol).is_none()
+            });
+        if imports_helper && !dynamic_libraries.iter().any(|d| d.contains("/libgcc_s.")) {
+            dynamic_libraries.push("/usr/lib/libgcc_s.1.dylib".to_string());
+        }
+
         let mut dylibs = Vec::new();
-        for dylib in &executable.dynamic_libraries {
+        for dylib in &dynamic_libraries {
             // There are some Free Software libraries bundled with touchHLE and
             // exposed via the guest file system (see Fs::new()).
             let dylib_path = fs::GuestPath::new(dylib);
@@ -710,6 +748,7 @@ impl Environment {
             guest_context: None,
             host_context: Some(main_thread_init_routine),
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=0u32.wrapping_sub(1)),
+            stack_from_app: false,
             framework_state: Default::default(),
             call_entry_sps: Vec::new(),
             unwound_regs: None,
@@ -739,6 +778,8 @@ impl Environment {
             is_app_picker: false,
             return_to_app_picker: false,
             quit_deadline: None,
+            main_events_at: None,
+            unwinding_threads: false,
             dump_file: None,
             yielder: std::ptr::null(),
             remaining_ticks: None,
@@ -859,6 +900,7 @@ impl Environment {
             guest_context: None,
             host_context: None,
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=0u32.wrapping_sub(1)),
+            stack_from_app: false,
             framework_state: Default::default(),
             call_entry_sps: Vec::new(),
             unwound_regs: None,
@@ -888,6 +930,8 @@ impl Environment {
             is_app_picker: true,
             return_to_app_picker: false,
             quit_deadline: None,
+            main_events_at: None,
+            unwinding_threads: false,
             dump_file: None,
             yielder: std::ptr::null(),
             remaining_ticks: None,
@@ -949,6 +993,8 @@ impl Environment {
             is_app_picker: true,
             return_to_app_picker: false,
             quit_deadline: None,
+            main_events_at: None,
+            unwinding_threads: false,
             dump_file: None,
             yielder: std::ptr::null(),
             remaining_ticks: None,
@@ -1137,14 +1183,19 @@ impl Environment {
 
     /// Create a new thread and return its ID. The `start_routine` and
     /// `user_data` arguments have the same meaning as the last two arguments to
-    /// `pthread_create`.
+    /// `pthread_create`. `stack_top` is the top of a stack the app gave, if
+    /// it gave one.
     pub fn new_thread(
         &mut self,
         start_routine: abi::GuestFunction,
         user_data: mem::MutVoidPtr,
         stack_size: GuestUSize,
+        stack_top: Option<GuestUSize>,
     ) -> ThreadId {
-        let stack_alloc = self.mem.alloc(stack_size);
+        let stack_alloc = match stack_top {
+            Some(top) => mem::Ptr::from_bits(top - stack_size),
+            None => self.mem.alloc(stack_size),
+        };
         let stack_high_addr = stack_alloc.to_bits() + stack_size;
         assert!(stack_high_addr.is_multiple_of(4));
 
@@ -1182,6 +1233,7 @@ impl Environment {
             guest_context: Some(Box::new(cpu::CpuContext::new())),
             host_context: Some(thread_routine),
             stack: Some(stack_alloc.to_bits()..=(stack_high_addr - 1)),
+            stack_from_app: stack_top.is_some(),
             framework_state: Default::default(),
             call_entry_sps: Vec::new(),
             unwound_regs: None,
@@ -1521,8 +1573,10 @@ impl Environment {
                 self = env;
                 let stack = self.threads[self.current_thread].stack.take().unwrap();
                 let stack: mem::MutVoidPtr = mem::Ptr::from_bits(*stack.start());
-                log_dbg!("Freeing thread {} stack {:?}", self.current_thread, stack);
-                self.mem.free(stack);
+                if !self.threads[self.current_thread].stack_from_app {
+                    log_dbg!("Freeing thread {} stack {:?}", self.current_thread, stack);
+                    self.mem.free(stack);
+                }
                 None
             } else {
                 Some(curr_host_context)
@@ -1576,6 +1630,9 @@ impl Environment {
                 }
 
                 let next_thread = self.schedule_next_thread();
+                if self.return_to_app_picker {
+                    return;
+                }
                 if next_thread != self.current_thread {
                     self.switch_thread(&mut old_context, next_thread);
                 }
@@ -1605,6 +1662,7 @@ impl Environment {
                     // are cleaned up by the drop handler.
                     let panic_cell = self.panic_cell.clone();
                     if let Some(ctx) = old_context {
+                        self.unwinding_threads = true;
                         panic_cell.set(Some(self));
                         std::mem::drop(ctx);
                         self = panic_cell.take().unwrap_or_else(|| {
@@ -1617,6 +1675,11 @@ impl Environment {
                     };
                     std::panic::resume_unwind(e);
                 }
+            }
+            if self.return_to_app_picker {
+                let thread = self.threads.get_mut(self.current_thread).unwrap();
+                thread.host_context = old_context;
+                return true;
             }
             curr_host_context = old_context.unwrap();
         }
@@ -1641,9 +1704,13 @@ impl Environment {
     /// with it but not in a frame the call made (whose return address would
     /// be the return-to-host routine).
     fn is_outside_current_call(&self, regs: &[u32; 16]) -> bool {
-        let Some(&entry_sp) = self.threads[self.current_thread].call_entry_sps.last() else {
+        let call_entry_sps = &self.threads[self.current_thread].call_entry_sps;
+        // There's nothing outside a thread's outermost call to unwind into,
+        // and the main thread's `start` never returns, so it has no frame.
+        if call_entry_sps.len() < 2 {
             return false;
-        };
+        }
+        let &entry_sp = call_entry_sps.last().unwrap();
         let (sp, lr) = (regs[cpu::Cpu::SP], regs[cpu::Cpu::LR]);
         let return_to_host = self.dyld.return_to_host_routine().addr_with_thumb_bit();
         sp > entry_sp || (sp == entry_sp && lr != return_to_host)
@@ -1748,6 +1815,8 @@ impl Environment {
             is_app_picker: false,
             return_to_app_picker: false,
             quit_deadline: None,
+            main_events_at: None,
+            unwinding_threads: false,
             yielder: std::ptr::null(),
             remaining_ticks: None,
             panic_cell: Rc::new(Cell::new(None)),
@@ -1925,6 +1994,14 @@ impl Environment {
     /// decrementing semaphores, setting the thread to be unblocked, etc.).
     /// It is not required that the thread is switched to immediately.
     fn schedule_next_thread(&mut self) -> ThreadId {
+        if self
+            .main_events_at
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+        {
+            echo!("Warning: main thread hasn't reached its run loop in 15s.");
+            self.stack_trace_all();
+            self.main_events_at = None;
+        }
         // GDB can allow schedule_next_thread to be called twice in a row -
         // we make sure that this works by immediately fufilling conditions
         // (relocking mutexes, decrementing semaphores, etc.)!
@@ -1932,8 +2009,13 @@ impl Environment {
             // Try to find a new thread to execute, starting with the thread
             // following the one currently executing.
             let mut next_awakening: Option<Instant> = None;
-            for i in 0..self.threads.len() {
-                let thread_id = (self.current_thread + 1 + i) % self.threads.len();
+            // While quitting, the main thread goes first when it can run, as
+            // its higher priority on iPhone OS lets it finish
+            // applicationWillTerminate: before the app's threads go on.
+            let main_first = self.quit_deadline.map(|_| 0);
+            let (current, count) = (self.current_thread, self.threads.len());
+            let others = (0..count).map(|i| (current + 1 + i) % count);
+            for thread_id in main_first.into_iter().chain(others) {
                 let candidate = &mut self.threads[thread_id];
 
                 if !candidate.is_running() {
@@ -1961,6 +2043,9 @@ impl Environment {
                         }
                     }
                     ThreadBlock::Semaphore(sem) => {
+                        // A cancellation point: sem_wait() ends it.
+                        let cancelled = thread_id != 0
+                            && self.libc_state.pthread.thread.cancel_pending(thread_id);
                         let host_sem_rc: &mut _ = self
                             .libc_state
                             .semaphore
@@ -1978,6 +2063,10 @@ impl Environment {
                             );
                             host_sem.value -= 1;
                             host_sem.waiting.remove(&self.current_thread);
+                            self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        } else if cancelled {
+                            host_sem.waiting.remove(&thread_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }
@@ -2085,6 +2174,11 @@ impl Environment {
                 // Try again, there should be some thread awake now (or
                 // there will be soon, since timing is approximate).
                 continue;
+            } else if self.quit_deadline.is_some() {
+                // Stuck while quitting: iOS would just end the app.
+                echo!("App deadlocked while quitting, returning to app picker anyway.");
+                self.return_to_app_picker = true;
+                return self.current_thread;
             } else {
                 // This should hopefully not happen, but if a thread is
                 // blocked on another thread waiting for a deferred return,
@@ -2180,6 +2274,8 @@ impl Drop for Environment {
             // A game's keyboard mustn't stay up over the app picker.
             w.stop_text_input_on_exit();
         }
+        // Nor its movie.
+        crate::frameworks::media_player::stop_host_movie();
         if self.threads.is_empty()
             || self
                 .threads
@@ -2191,6 +2287,7 @@ impl Drop for Environment {
         }
         unsafe {
             let mut env = std::mem::replace(self, Environment::new_fake());
+            env.unwinding_threads = true;
             let panic_cell = env.panic_cell.clone();
             let threads_len = env.threads.len();
             for i in 0..threads_len {

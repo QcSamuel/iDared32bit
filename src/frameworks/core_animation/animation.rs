@@ -384,10 +384,34 @@ fn apply_animation(
                 get_from_and_by_values(Some(current), from_value, to_value, by_value);
             let scale = from_value + by_value * interpolation_amount;
             if key_path != "transform.scale.y" {
-                set_scale(presentation, "transform.scale.x", scale.x);
+                set_scale(
+                    &mut presentation.affine_transform,
+                    "transform.scale.x",
+                    scale.x,
+                );
             }
             if key_path != "transform.scale.x" {
-                set_scale(presentation, "transform.scale.y", scale.y);
+                set_scale(
+                    &mut presentation.affine_transform,
+                    "transform.scale.y",
+                    scale.y,
+                );
+            }
+        }
+        "position.x" | "position.y" => {
+            let from_value = id_as_option(from_value).map(|obj| msg![env; obj floatValue]);
+            let to_value = id_as_option(to_value).map(|obj| msg![env; obj floatValue]);
+            let by_value = id_as_option(by_value).map(|obj| msg![env; obj floatValue]);
+            let is_x = key_path.ends_with('x');
+            let position = presentation.position;
+            let current = if is_x { position.x } else { position.y };
+            let (from_value, by_value) =
+                get_from_and_by_values(Some(current), from_value, to_value, by_value);
+            let value = from_value + by_value * interpolation_amount;
+            if is_x {
+                presentation.position.x = value;
+            } else {
+                presentation.position.y = value;
             }
         }
         "transform.translation.x" | "transform.translation.y" => {
@@ -592,7 +616,11 @@ fn keyframe_components(env: &mut Environment, key_path: &str, value: id) -> Comp
         | "transform.rotation.z"
         | "transform.scale"
         | "transform.scale.x"
-        | "transform.scale.y" => {
+        | "transform.scale.y"
+        | "transform.translation.x"
+        | "transform.translation.y"
+        | "position.x"
+        | "position.y" => {
             let value: f32 = msg![env; value floatValue];
             vec![value]
         }
@@ -629,15 +657,20 @@ fn apply_keyframes(
     keyframes: Keyframes,
     time: f32,
 ) {
+    // A path's curves are split into lines (see [path_points]): the points'
+    // vertex numbers, as times are per vertex unless paced.
+    let mut vertices: Option<Vec<f32>> = None;
     let values: Vec<Components> = if keyframes.path != nil {
         assert!(
             matches!(key_path, "position" | "anchorPoint"),
             "Keyframe path for key {}",
             key_path
         );
-        path_points(env, keyframes.path)
+        let points = path_points(env, keyframes.path);
+        vertices = Some(points.iter().map(|&(_, vertex)| vertex).collect());
+        points
             .into_iter()
-            .map(|CGPoint { x, y }| vec![x, y])
+            .map(|(CGPoint { x, y }, _)| vec![x, y])
             .collect()
     } else if key_path == "contents" {
         // Images can't be interpolated, so use their indices.
@@ -682,6 +715,11 @@ fn apply_keyframes(
     }
     let paced = mode == kCAAnimationPaced;
     let discrete = mode == kCAAnimationDiscrete;
+    let vertices = vertices.filter(|_| !paced);
+    let n = match &vertices {
+        Some(vertices) => *vertices.last().unwrap() as usize + 1,
+        None => n,
+    };
 
     // When each keyframe is reached, from 0 to 1.
     let even = |count: usize| -> Vec<f32> {
@@ -729,8 +767,9 @@ fn apply_keyframes(
         .iter()
         .rposition(|&key_time| key_time <= time)
         .unwrap_or(0);
-    let value = if discrete || index + 1 >= n {
-        values[index].clone()
+    // Where it is: a keyframe, plus how far it is to the next one.
+    let position = if discrete || index + 1 >= n {
+        index as f32
     } else {
         let span = key_times[index + 1] - key_times[index];
         let mut amount = if span > 0.0 {
@@ -743,11 +782,29 @@ fn apply_keyframes(
                 amount = msg![env; function _solveForInput: amount];
             }
         }
-        values[index]
+        index as f32 + amount
+    };
+    // The split point at or before that vertex position.
+    let (index, amount) = match &vertices {
+        Some(vertices) => {
+            let i = vertices.iter().rposition(|&v| v <= position).unwrap_or(0);
+            let span = vertices.get(i + 1).map_or(0.0, |&next| next - vertices[i]);
+            let amount = if span > 0.0 {
+                (position - vertices[i]) / span
+            } else {
+                0.0
+            };
+            (i, amount)
+        }
+        None => (position as usize, position.fract()),
+    };
+    let value: Components = match values.get(index + 1) {
+        Some(next) if amount > 0.0 => values[index]
             .iter()
-            .zip(&values[index + 1])
+            .zip(next)
             .map(|(a, b)| a + (b - a) * amount)
-            .collect()
+            .collect(),
+        _ => values[index].clone(),
     };
 
     match key_path {
@@ -783,8 +840,12 @@ fn apply_keyframes(
             presentation.affine_transform = current.rotate(value[0] - current_angle);
         }
         "transform.scale" | "transform.scale.x" | "transform.scale.y" => {
-            set_scale(presentation, key_path, value[0])
+            set_scale(&mut presentation.affine_transform, key_path, value[0])
         }
+        "position.x" => presentation.position.x = value[0],
+        "position.y" => presentation.position.y = value[0],
+        "transform.translation.x" => presentation.affine_transform.tx = value[0],
+        "transform.translation.y" => presentation.affine_transform.ty = value[0],
         "transform" => presentation.affine_transform = transform_from_components(&value),
         "contents" => presentation.contents = keyframes.values[value[0] as usize],
         _ => unreachable!(),
@@ -813,10 +874,24 @@ fn get_scale(presentation: &CALayerHostObject, key_path: &str) -> f32 {
     }
 }
 
+/// Replace the part of a transform a `transform.` key path refers to
+/// (`setValue:forKeyPath:`), or false for other key paths.
+pub(super) fn set_transform_key(t: &mut CGAffineTransform, key_path: &str, value: f32) -> bool {
+    match key_path {
+        "transform.rotation" | "transform.rotation.z" => *t = t.rotate(value - t.b.atan2(t.a)),
+        "transform.scale" | "transform.scale.x" | "transform.scale.y" => {
+            set_scale(t, key_path, value)
+        }
+        "transform.translation.x" => t.tx = value,
+        "transform.translation.y" => t.ty = value,
+        _ => return false,
+    }
+    true
+}
+
 /// Replace the scale a `transform.scale` key path refers to, keeping the
 /// rotation and translation.
-fn set_scale(presentation: &mut CALayerHostObject, key_path: &str, scale: f32) {
-    let t = &mut presentation.affine_transform;
+fn set_scale(t: &mut CGAffineTransform, key_path: &str, scale: f32) {
     let angle = t.b.atan2(t.a);
     let (sin, cos) = angle.sin_cos();
     let mut scale_x = t.a.hypot(t.b);

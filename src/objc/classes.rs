@@ -10,7 +10,7 @@
 //! Resources:
 //! - [[objc explain]: Classes and metaclasses](http://www.sealiesoftware.com/blog/archive/2009/04/14/objc_explain_Classes_and_metaclasses.html), especially [the PDF diagram](http://www.sealiesoftware.com/blog/class%20diagram.pdf)
 
-use super::methods::Method;
+use super::methods::{GuestIMP, Method};
 use super::properties::IVar;
 use super::{
     id, ivar_list_t, method_list_t, method_t, nil, objc_object, AnyHostObject, HostIMP, HostObject,
@@ -20,7 +20,6 @@ use crate::libc::string::strdup;
 use crate::mach_o::MachO;
 use crate::mem::{guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutPtr, Ptr, SafeRead};
 use crate::Environment;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 
 /// Generic pointer to an Objective-C class or metaclass.
@@ -480,6 +479,28 @@ impl ClassHostObject {
     // See methods.rs for binary method parsing
 }
 
+/// Mobclix's classes without its prefix (exact names, as `MC` alone is too
+/// common to fake by prefix).
+const MOBCLIX_HELPERS: &[&str] = &[
+    "MCBrowserViewController",
+    "MCConfig",
+    "MCCrashReportController",
+    "MCEGOHTTPFormRequest",
+    "MCEGOHTTPRequest",
+    "MCEnvironment",
+    "MCHTTPFormRequest",
+    "MCHTTPRequest",
+    "MCLogs",
+    "MCResourcesController",
+    "MCSession",
+    "MCSessionTracking",
+];
+
+fn is_open_feint_class(name: &str) -> bool {
+    name.strip_prefix("OF")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 /// Decide whether a certain class/metaclass pair from the guest app should use
 /// fake class host objects and return the substitutions if so.
 ///
@@ -491,6 +512,7 @@ fn substitute_classes(
     mem: &Mem,
     class: Class,
     metaclass: Class,
+    has_open_feint: bool,
 ) -> Option<(Box<FakeClass>, Box<FakeClass>)> {
     let class_t { data, .. } = mem.read(class.cast());
     let class_rw_t { name, .. } = mem.read(data);
@@ -502,6 +524,7 @@ fn substitute_classes(
     // don't support yet. This isn't "ad blocking" because ads no longer work
     // on real devices anyway :)
     if !(name.starts_with("AdMob")
+        || name.starts_with("GAD") // Google AdMob
         || name.starts_with("AdWhirl")
         || name.starts_with("AltAds")
         || name.starts_with("AS_") // Burstly's internal classes
@@ -510,7 +533,15 @@ fn substitute_classes(
         || name.starts_with("Flurry")
         || name.starts_with("Mobclix")
         || name.starts_with("OpenFeint")
+        // OpenFeint's own classes, only where it's linked in: with OpenFeint
+        // faked, they'd look up controllers without its "OF" prefix.
+        || (has_open_feint && is_open_feint_class(name))
         || name.starts_with("FLStat")
+        || name.starts_with("InMobi")
+        || MOBCLIX_HELPERS.contains(&name)
+        || name == "VGVunglePub" // Vungle's entry point; its classes are VG*
+        || name == "VungleManager" // Vungle's Unity plugin
+        || name == "UAirship" // Urban Airship's entry point
         || name.starts_with("Tapjoy"))
     {
         return None;
@@ -573,6 +604,15 @@ impl ObjC {
     /// implementation of the class, panic.
     pub fn get_known_class(&mut self, name: &str, mem: &mut Mem) -> Class {
         self.link_class_inner(name, /* is_metaclass: */ false, mem, false)
+    }
+
+    /// Like [Self::get_known_class], but `None` if there's no such class,
+    /// either in the app or implemented by us.
+    pub fn try_get_known_class(&mut self, name: &str, mem: &mut Mem) -> Option<Class> {
+        if self.get_class(name, false, mem).is_none() && Self::find_template(name).is_none() {
+            return None;
+        }
+        Some(self.get_known_class(name, mem))
     }
 
     fn link_class_inner(
@@ -684,34 +724,45 @@ impl ObjC {
 
         assert!(list.size % 4 == 0);
         let base: ConstPtr<Class> = Ptr::from_bits(list.addr);
+        let has_open_feint = (0..(list.size / 4)).any(|i| {
+            let class: Class = mem.read(base + i);
+            let class_t { data, .. } = mem.read(class.cast());
+            let class_rw_t { name, .. } = mem.read(data);
+            mem.cstr_at_utf8(name).unwrap() == "OpenFeint"
+        });
         for i in 0..(list.size / 4) {
             let class = mem.read(base + i);
+            // Some linkers list a class twice (BackStab's GLLiveUtil).
+            if self.objects.contains_key(&class) {
+                continue;
+            }
             let metaclass = Self::read_isa(class, mem);
 
-            let name = if let Some(fakes) = substitute_classes(mem, class, metaclass) {
-                let (class_host_object, metaclass_host_object) = fakes;
+            let name =
+                if let Some(fakes) = substitute_classes(mem, class, metaclass, has_open_feint) {
+                    let (class_host_object, metaclass_host_object) = fakes;
 
-                assert!(class_host_object.name == metaclass_host_object.name);
-                let name = class_host_object.name.clone();
+                    assert!(class_host_object.name == metaclass_host_object.name);
+                    let name = class_host_object.name.clone();
 
-                self.register_static_object(class, class_host_object);
-                self.register_static_object(metaclass, metaclass_host_object);
-                name
-            } else {
-                let class_host_object = Box::new(ClassHostObject::from_bin(
-                    class, /* is_metaclass: */ false, mem, self,
-                ));
-                let metaclass_host_object = Box::new(ClassHostObject::from_bin(
-                    metaclass, /* is_metaclass: */ true, mem, self,
-                ));
+                    self.register_static_object(class, class_host_object);
+                    self.register_static_object(metaclass, metaclass_host_object);
+                    name
+                } else {
+                    let class_host_object = Box::new(ClassHostObject::from_bin(
+                        class, /* is_metaclass: */ false, mem, self,
+                    ));
+                    let metaclass_host_object = Box::new(ClassHostObject::from_bin(
+                        metaclass, /* is_metaclass: */ true, mem, self,
+                    ));
 
-                assert!(class_host_object.name == metaclass_host_object.name);
-                let name = class_host_object.name.clone();
+                    assert!(class_host_object.name == metaclass_host_object.name);
+                    let name = class_host_object.name.clone();
 
-                self.register_static_object(class, class_host_object);
-                self.register_static_object(metaclass, metaclass_host_object);
-                name
-            };
+                    self.register_static_object(class, class_host_object);
+                    self.register_static_object(metaclass, metaclass_host_object);
+                    name
+                };
 
             self.classes.insert(name.to_string(), class);
         }
@@ -1049,6 +1100,48 @@ impl ObjC {
         false
     }
 
+    /// The `@dynamic` property (one with no ivar) of `class` or its
+    /// superclasses whose getter or setter is `selector`: its name, its
+    /// attributes, and whether `selector` is the setter.
+    pub fn find_dynamic_property(
+        &self,
+        mem: &Mem,
+        class: Class,
+        selector: &str,
+    ) -> Option<(String, String, bool)> {
+        let mut class = class;
+        while class != nil {
+            let host_object: &ClassHostObject = self.borrow(class);
+            for &property in &host_object.properties {
+                let objc_property { name, attributes } = mem.read(property);
+                let name = mem.cstr_at_utf8(name).unwrap();
+                let attributes = mem.cstr_at_utf8(attributes).unwrap();
+                let attribute = |c| attributes.split(',').find_map(|a| a.strip_prefix(c));
+                if attribute('V').is_some() {
+                    continue;
+                }
+                let getter = attribute('G').unwrap_or(name);
+                let setter = attribute('S').map_or_else(
+                    || format!("set{}{}:", name[..1].to_uppercase(), &name[1..]),
+                    str::to_string,
+                );
+                let is_setter = selector == setter && attribute('R').is_none();
+                if is_setter || selector == getter {
+                    return Some((name.to_string(), attributes.to_string(), is_setter));
+                }
+            }
+            class = host_object.superclass;
+        }
+        None
+    }
+
+    /// Adds a method to `class` itself, as `class_addMethod` does.
+    pub fn add_host_method(&mut self, class: Class, selector: SEL, types: &str, imp: IMP) {
+        let host_object: &mut ClassHostObject = self.borrow_mut(class);
+        let types = types.to_string();
+        host_object.methods.insert(selector, Method { types, imp });
+    }
+
     pub fn class_is_subclass_of(&self, class: Class, superclass: Class) -> bool {
         if class == superclass {
             return true;
@@ -1072,6 +1165,11 @@ impl ObjC {
     pub fn get_class_name(&self, class: Class) -> &str {
         self.try_get_class_name(class)
             .expect("Could not get class name!")
+    }
+
+    /// Whether the emulator implements this class, rather than the app.
+    pub fn class_is_host(&self, class: Class) -> bool {
+        Self::find_template(self.get_class_name(class)).is_some()
     }
 
     pub fn get_superclass(&self, class: Class) -> Class {
@@ -1153,9 +1251,23 @@ impl ObjC {
 
 pub(super) fn objc_getClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
     let name_str = env.mem.cstr_at_utf8(name).unwrap();
+    // nil for no such class, as on iOS: games check for their own classes.
+    // Logged, as it may be an iOS class we lack.
+    let name_str = name_str.to_string();
     env.objc
-        .get_class(name_str, false, &env.mem)
-        .unwrap_or_else(|| panic!("objc_getClass() for unimplemented class {name_str}"))
+        .try_get_known_class(&name_str, &mut env.mem)
+        .unwrap_or_else(|| {
+            log!(
+                "objc_getClass({:?}): no such class, returning nil",
+                name_str
+            );
+            nil
+        })
+}
+
+/// `objc_getClass` without the unknown-class handler, which we don't have.
+pub(super) fn objc_lookUpClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
+    objc_getClass(env, name)
 }
 
 pub(super) fn class_getSuperclass(env: &mut Environment, cls: Class) -> Class {
@@ -1240,6 +1352,37 @@ pub(super) fn property_getAttributes(
     env.mem.read(property).attributes
 }
 
+/// Adds a method, unless the class itself already has one of that name (one
+/// it inherits doesn't count: this overrides it).
+pub(super) fn class_addMethod(
+    env: &mut Environment,
+    cls: Class,
+    name: SEL,
+    imp: IMP,
+    types: ConstPtr<u8>,
+) -> bool {
+    if env
+        .objc
+        .borrow::<ClassHostObject>(cls)
+        .methods
+        .contains_key(&name)
+    {
+        return false;
+    }
+    log_dbg!(
+        "class_addMethod: {:?} for method {}",
+        imp,
+        name.as_str(&env.mem)
+    );
+    // TODO: avoid unnecessary copy of types
+    let types_copy = strdup(env, types).cast_const();
+    let types = env.mem.cstr_at_utf8(types).unwrap().to_owned();
+    let host_object = env.objc.borrow_mut::<ClassHostObject>(cls);
+    host_object.methods.insert(name, Method { types, imp });
+    host_object.guest_method_signatures.insert(name, types_copy);
+    true
+}
+
 pub(super) fn class_replaceMethod(
     env: &mut Environment,
     cls: Class,
@@ -1247,26 +1390,10 @@ pub(super) fn class_replaceMethod(
     imp: IMP,
     types: ConstPtr<u8>,
 ) -> IMP {
-    // TODO: avoid unnecessary copy of types
-    let types_copy = strdup(env, types).cast_const();
-    let &mut ClassHostObject {
-        ref mut methods,
-        ref mut guest_method_signatures,
-        ..
-    } = env.objc.borrow_mut(cls);
-    if let Entry::Vacant(e) = methods.entry(name) {
-        // TODO: use `class_addMethod` once implemented
-        log_dbg!(
-            "class_replaceMethod: adding new implementation {:?} for method {}",
-            imp,
-            name.as_str(&env.mem)
-        );
-        let types = env.mem.cstr_at_utf8(types).unwrap().to_owned();
-        e.insert(Method { types, imp });
-        guest_method_signatures.insert(name, types_copy);
+    if class_addMethod(env, cls, name, imp.clone(), types) {
         return IMP::guest_null();
     }
-    env.mem.free(types_copy.cast().cast_mut());
+    let ClassHostObject { methods, .. } = env.objc.borrow_mut(cls);
     // TODO: use `method_setImplementation` once implemented
     // Note: encoding types are ignored
     let method = methods.get_mut(&name).unwrap();
@@ -1287,20 +1414,43 @@ pub(super) fn class_getInstanceMethod(
     name: SEL,
 ) -> MutPtr<method_t> {
     let mut class = cls;
-    let (imp, types) = loop {
+    let (imp, types, host_types) = loop {
         if class == nil {
             return Ptr::null();
         }
         let host_object: &ClassHostObject = env.objc.borrow(class);
-        match host_object.methods.get(&name).map(|method| &method.imp) {
-            Some(IMP::Guest(imp)) => {
+        match host_object.methods.get(&name) {
+            Some(Method {
+                imp: IMP::Guest(imp),
+                ..
+            }) => {
                 let types = host_object.guest_method_signatures.get(&name);
-                break (Some(*imp), types.copied().unwrap_or(Ptr::null()));
+                break (Some(*imp), types.copied().unwrap_or(Ptr::null()), None);
             }
             // Host methods can't be called directly by the app, but sending the
             // message has the same ABI and reaches them.
-            Some(IMP::Host(_)) => break (None, Ptr::null()),
+            Some(Method {
+                imp: IMP::Host(_),
+                types,
+            }) => break (None, Ptr::null(), Some(types.clone())),
             None => class = host_object.superclass,
+        }
+    };
+    let existing = env.objc.method_handles.get(&(class, name)).copied();
+    // Host methods' types are kept as "R:args"; Apple's put self's "@" after
+    // the return type. TODO: argument offsets, and struct types.
+    let types = match (host_types, existing) {
+        // A host method's selector given a guest IMP keeps its types.
+        (None, Some(ptr)) if types.is_null() => env.mem.read(ptr).types,
+        (None, _) => types,
+        (Some(_), Some(ptr)) if !env.mem.read(ptr).types.is_null() => env.mem.read(ptr).types,
+        (Some(host_types), _) => {
+            let mut chars = host_types.chars();
+            let ret = chars.next().unwrap_or('v');
+            let encoding = format!("{}@{}", ret, chars.as_str());
+            env.mem
+                .alloc_and_write_cstr(encoding.as_bytes())
+                .cast_const()
         }
     };
     let imp = match imp {
@@ -1316,13 +1466,119 @@ pub(super) fn class_getInstanceMethod(
         imp,
     };
     // Same method, same pointer, but with the current implementation.
-    if let Some(&ptr) = env.objc.method_handles.get(&(class, name)) {
+    if let Some(ptr) = existing {
         env.mem.write(ptr, method);
         return ptr;
     }
     let ptr = env.mem.alloc_and_write(method);
     env.objc.method_handles.insert((class, name), ptr);
     ptr
+}
+
+/// Class methods are the metaclass's instance methods.
+pub(super) fn class_getClassMethod(
+    env: &mut Environment,
+    cls: Class,
+    name: SEL,
+) -> MutPtr<method_t> {
+    if cls == nil {
+        return Ptr::null();
+    }
+    let metaclass = ObjC::read_isa(cls, &env.mem);
+    class_getInstanceMethod(env, metaclass, name)
+}
+
+/// Updates a `Method` handle from [class_getInstanceMethod], as the method
+/// may have been replaced since it was given out.
+fn refresh_method_handle(env: &mut Environment, method: MutPtr<method_t>) {
+    if let Some((class, name)) = method_handle_key(env, method) {
+        class_getInstanceMethod(env, class, name);
+    }
+}
+
+pub(super) fn method_getImplementation(
+    env: &mut Environment,
+    method: MutPtr<method_t>,
+) -> GuestIMP {
+    if method.is_null() {
+        return GuestIMP::from_addr_with_thumb_bit(0);
+    }
+    refresh_method_handle(env, method);
+    env.mem.read(method).imp
+}
+
+pub(super) fn method_getTypeEncoding(
+    env: &mut Environment,
+    method: MutPtr<method_t>,
+) -> ConstPtr<u8> {
+    if method.is_null() {
+        return Ptr::null();
+    }
+    refresh_method_handle(env, method);
+    env.mem.read(method).types
+}
+
+/// The class and selector of a `Method` from [class_getInstanceMethod].
+fn method_handle_key(env: &Environment, method: MutPtr<method_t>) -> Option<(Class, SEL)> {
+    env.objc
+        .method_handles
+        .iter()
+        .find(|&(_, &handle)| handle == method)
+        .map(|(&key, _)| key)
+}
+
+pub(super) fn method_setImplementation(
+    env: &mut Environment,
+    method: MutPtr<method_t>,
+    imp: GuestIMP,
+) -> GuestIMP {
+    let Some((class, name)) = method_handle_key(env, method) else {
+        log!(
+            "method_setImplementation({:?}, {:?}): unknown method",
+            method,
+            imp
+        );
+        return GuestIMP::from_addr_with_thumb_bit(0);
+    };
+    // As method_getImplementation gives it (objc_msgSend for ours).
+    let old = method_getImplementation(env, method);
+    let msg_send = env
+        .dyld
+        .create_proc_address(&mut env.mem, &mut env.cpu, "_objc_msgSend")
+        .unwrap();
+    if imp.addr_with_thumb_bit() == msg_send.addr_with_thumb_bit() {
+        // It would send the selector again, forever.
+        log!("Warning: method_setImplementation() with one of our methods' IMPs");
+    }
+    let methods = &mut env.objc.borrow_mut::<ClassHostObject>(class).methods;
+    methods.get_mut(&name).unwrap().imp = IMP::Guest(imp);
+    refresh_method_handle(env, method);
+    old
+}
+
+pub(super) fn method_exchangeImplementations(
+    env: &mut Environment,
+    m1: MutPtr<method_t>,
+    m2: MutPtr<method_t>,
+) {
+    let (Some(key1), Some(key2)) = (method_handle_key(env, m1), method_handle_key(env, m2)) else {
+        log!(
+            "method_exchangeImplementations({:?}, {:?}): unknown",
+            m1,
+            m2
+        );
+        return;
+    };
+    // Only the implementations move: types stay with their selectors.
+    let imp1 = env.objc.borrow::<ClassHostObject>(key1.0).methods[&key1.1]
+        .imp
+        .clone();
+    let methods = &mut env.objc.borrow_mut::<ClassHostObject>(key2.0).methods;
+    let imp2 = std::mem::replace(&mut methods.get_mut(&key2.1).unwrap().imp, imp1);
+    let methods = &mut env.objc.borrow_mut::<ClassHostObject>(key1.0).methods;
+    methods.get_mut(&key1.1).unwrap().imp = imp2;
+    refresh_method_handle(env, m1);
+    refresh_method_handle(env, m2);
 }
 
 pub(super) fn class_getMethodImplementation(env: &mut Environment, cls: Class, name: SEL) -> IMP {

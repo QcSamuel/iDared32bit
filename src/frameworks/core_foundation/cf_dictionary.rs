@@ -35,7 +35,10 @@ fn CFDictionaryCreateMutable(
     value_callbacks: ConstPtr<CFDictionaryValueCallBacks>,
 ) -> CFMutableDictionaryRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert_eq!(capacity, 0); // TODO: fixed capacity support
+
+    // A capacity is only a limit correct code stays within, so a dictionary
+    // that can grow behaves the same.
+    assert!(capacity >= 0);
 
     let new = msg_class![env; _touchHLE_NSMutableDictionary_non_retaining alloc];
     msg![env; new initWithKeyCallbacks:key_callbacks andValueCallbacks:value_callbacks]
@@ -199,14 +202,17 @@ fn _touchHLE_CFDictionary_hash(env: &mut Environment, value: ConstVoidPtr) -> CF
     CFHash(env, value.cast_mut().cast())
 }
 
-struct DefaultCallbackFunctions {
-    retain: GuestFunction,
-    release: GuestFunction,
-    copy_desc: GuestFunction,
-    equal: GuestFunction,
+pub(super) struct DefaultCallbackFunctions {
+    pub(super) retain: GuestFunction,
+    pub(super) release: GuestFunction,
+    pub(super) copy_desc: GuestFunction,
+    pub(super) equal: GuestFunction,
     hash: GuestFunction,
 }
-fn create_default_callback_functions(mem: &mut Mem, dyld: &mut Dyld) -> DefaultCallbackFunctions {
+pub(super) fn create_default_callback_functions(
+    mem: &mut Mem,
+    dyld: &mut Dyld,
+) -> DefaultCallbackFunctions {
     let retain_sym = "__touchHLE_CFDictionary_retain";
     let retain_hf: HostFunction =
         &(_touchHLE_CFDictionary_retain as fn(&mut Environment, _, _) -> _);

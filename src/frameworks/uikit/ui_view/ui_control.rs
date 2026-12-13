@@ -9,6 +9,7 @@
 //! - The [Target-Action section](https://developer.apple.com/library/archive/documentation/General/Conceptual/CocoaEncyclopedia/Target-Action/Target-Action.html) of Apple's "Concepts in Objective-C Programming".
 
 pub mod ui_button;
+pub mod ui_date_picker;
 pub mod ui_segmented_control;
 pub mod ui_slider;
 pub mod ui_switch;
@@ -31,6 +32,7 @@ const UIControlEventTouchDragEnter: UIControlEvents = 1 << 4;
 const UIControlEventTouchDragExit: UIControlEvents = 1 << 5;
 pub const UIControlEventTouchUpInside: UIControlEvents = 1 << 6;
 const UIControlEventTouchUpOutside: UIControlEvents = 1 << 7;
+const UIControlEventTouchCancel: UIControlEvents = 1 << 8;
 pub const UIControlEventValueChanged: UIControlEvents = 1 << 12;
 pub const UIControlEventEditingDidBegin: UIControlEvents = 1 << 16;
 pub const UIControlEventEditingChanged: UIControlEvents = 1 << 17;
@@ -41,12 +43,18 @@ pub const UIControlEventEditingDidEndOnExit: UIControlEvents = 1 << 19;
 pub type UIControlContentVerticalAlignment = NSInteger;
 const UIControlContentVerticalAlignmentCenter: UIControlContentVerticalAlignment = 0;
 
+pub type UIControlContentHorizontalAlignment = NSInteger;
+pub const UIControlContentHorizontalAlignmentCenter: UIControlContentHorizontalAlignment = 0;
+pub const UIControlContentHorizontalAlignmentLeft: UIControlContentHorizontalAlignment = 1;
+pub const UIControlContentHorizontalAlignmentRight: UIControlContentHorizontalAlignment = 2;
+
 pub(super) struct UIControlHostObject {
     superclass: super::UIViewHostObject,
     enabled: bool,
     selected: bool,
     highlighted: bool,
     contentVerticalAlignment: UIControlContentVerticalAlignment,
+    content_horizontal_alignment: UIControlContentHorizontalAlignment,
     /// `UITouch*` of the touch currently being tracked, [nil] if none
     tracked_touch: id,
     tracking: bool,
@@ -63,6 +71,7 @@ impl Default for UIControlHostObject {
             selected: false,
             highlighted: false,
             contentVerticalAlignment: UIControlContentVerticalAlignmentCenter,
+            content_horizontal_alignment: UIControlContentHorizontalAlignmentCenter,
             tracked_touch: nil,
             tracking: false,
             action_targets: Vec::new(),
@@ -103,7 +112,9 @@ pub(super) fn send_actions(
     for (target, action) in action_targets {
         assert!(target != nil); // TODO
 
-        () = msg![env; this sendAction:action to:target forEvent:event];
+        if !action.is_null() {
+            () = msg![env; this sendAction:action to:target forEvent:event];
+        }
     }
     any
 }
@@ -127,6 +138,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         selected: _,
         highlighted: _,
         contentVerticalAlignment: _,
+        content_horizontal_alignment: _,
         tracking: _,
         action_targets: _, // targets are weak references, nothing to do
         tracked_touch,
@@ -185,6 +197,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setContentVerticalAlignment:(UIControlContentVerticalAlignment)contentVerticalAlignment {
     env.objc.borrow_mut::<UIControlHostObject>(this).contentVerticalAlignment = contentVerticalAlignment;
+}
+
+- (UIControlContentHorizontalAlignment)contentHorizontalAlignment {
+    env.objc.borrow::<UIControlHostObject>(this).content_horizontal_alignment
+}
+
+- (())setContentHorizontalAlignment:(UIControlContentHorizontalAlignment)alignment {
+    env.objc.borrow_mut::<UIControlHostObject>(this).content_horizontal_alignment = alignment;
+    () = msg![env; this setNeedsLayout];
 }
 
 - (bool)tracking {
@@ -292,6 +313,21 @@ pub const CLASSES: ClassExports = objc_classes! {
         false => UIControlEventTouchUpOutside,
     });
 }
+// A gesture recognizer took the touch: no touch-up action.
+- (())touchesCancelled:(id)touches // NSSet* of UITouch*
+             withEvent:(id)event { // UIEvent*
+    let tracked_touch = env.objc.borrow::<UIControlHostObject>(this).tracked_touch;
+    if tracked_touch == nil || !msg![env; touches containsObject:tracked_touch] {
+        return;
+    }
+    () = msg![env; this cancelTrackingWithEvent:event];
+    release(env, tracked_touch);
+    let host_obj = env.objc.borrow_mut::<UIControlHostObject>(this);
+    host_obj.tracked_touch = nil;
+    host_obj.tracking = false;
+    () = msg![env; this setHighlighted:false];
+    send_actions(env, this, event, UIControlEventTouchCancel);
+}
 
 - (())addTarget:(id)target
          action:(SEL)action
@@ -309,10 +345,13 @@ forControlEvents:(UIControlEvents)events {
     }
     // The target is a *weak* reference!
 
-    // The selector must be for a method with zero to two arguments
-    let sel_str = action.as_str(&env.mem);
-    let colon_count = sel_str.bytes().filter(|&b| b == b':').count();
-    assert!([0, 1, 2].contains(&colon_count));
+    // The selector must be for a method with zero to two arguments. A NULL
+    // one is kept, but sends nothing.
+    if !action.is_null() {
+        let sel_str = action.as_str(&env.mem);
+        let colon_count = sel_str.bytes().filter(|&b| b == b':').count();
+        assert!([0, 1, 2].contains(&colon_count));
+    }
 
     env.objc.borrow_mut::<UIControlHostObject>(this).action_targets.push((target, action, events));
 }
@@ -329,6 +368,12 @@ forControlEvents:(UIControlEvents)events {
         }
     }
     action_targets.retain(|&(_, _, e)| e != 0);
+}
+
+// Sends the actions for these events, with no event, as when a control is
+// used.
+- (())sendActionsForControlEvents:(UIControlEvents)events {
+    send_actions(env, this, nil, events);
 }
 
 - (())sendAction:(SEL)action

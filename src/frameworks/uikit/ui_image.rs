@@ -6,7 +6,10 @@
 //! `UIImage`.
 
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::frameworks::core_graphics::cg_context::CGContextDrawImage;
+use crate::frameworks::core_graphics::cg_context::{
+    CGContextClipToRect, CGContextDrawImage, CGContextRef, CGContextRestoreGState,
+    CGContextSaveGState, CGContextScaleCTM, CGContextTranslateCTM,
+};
 use crate::frameworks::core_graphics::cg_image::{self, CGImageRef, CGImageRelease, CGImageRetain};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
@@ -14,7 +17,7 @@ use crate::frameworks::foundation::{ns_data, ns_string, NSInteger};
 use crate::frameworks::uikit::ui_graphics::UIGraphicsGetCurrentContext;
 use crate::fs::GuestPath;
 use crate::image::Image;
-use crate::mem::MutVoidPtr;
+use crate::mem::{GuestUSize, MutVoidPtr};
 use crate::objc::{
     autorelease, id, msg, msg_class, msg_send, nil, objc_classes, release, retain, ClassExports,
     HostObject, NSZonePtr, SEL,
@@ -22,12 +25,12 @@ use crate::objc::{
 use crate::Environment;
 use std::collections::HashMap;
 
-const CACHE_SIZE: usize = 60;
-
 #[derive(Default)]
 pub struct State {
     /// Cache of images for `[UIImage imageNamed:]` method.
-    /// Images are explicitly retained.
+    /// Images are explicitly retained, and kept, as on iPhone OS until a
+    /// memory warning (which we never send): games keep their CGImages.
+    /// TODO: free them on memory warnings, if those are ever sent.
     cached_images: HashMap<String, id>,
 }
 impl State {
@@ -45,6 +48,23 @@ struct UIImageHostObject {
     scale: CGFloat,
 }
 impl HostObject for UIImageHostObject {}
+
+/// Draws an image the right way up in a UIKit context. `CGContextDrawImage`
+/// alone draws it upside down there, as Quartz's y axis points up.
+fn draw_upright(env: &mut Environment, context: CGContextRef, rect: CGRect, image: CGImageRef) {
+    CGContextSaveGState(env, context);
+    CGContextTranslateCTM(env, context, 0.0, rect.origin.y + rect.size.height);
+    CGContextScaleCTM(env, context, 1.0, -1.0);
+    let rect = CGRect {
+        origin: CGPoint {
+            x: rect.origin.x,
+            y: 0.0,
+        },
+        size: rect.size,
+    };
+    CGContextDrawImage(env, context, rect, image);
+    CGContextRestoreGState(env, context);
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -75,9 +95,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)imageNamed:(id)name { // NSString*
-    // As on iOS, there's no image without a name.
-    if name == nil {
-        log!("Warning: [UIImage imageNamed:nil] => nil");
+    // As on iOS, there's no image without a name. (pathForResource: would
+    // give the bundle's first file for an empty one.)
+    let len: crate::frameworks::foundation::NSUInteger = msg![env; name length];
+    if len == 0 {
+        log!("Warning: [UIImage imageNamed:] with no name => nil");
         return nil;
     }
     // TODO: figure out whether this is actually correct in all cases
@@ -87,14 +109,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     if path == nil {
         log!("Warning: [UIImage imageNamed:{:?}] => nil", name_str);
         return nil;
-    }
-    // TODO: find a better eviction policy
-    if State::get(env).cached_images.len() > CACHE_SIZE {
-        let cache = std::mem::take(&mut State::get_mut(env).cached_images);
-        log_dbg!("Evicting {} images from UIImage cache.", cache.len());
-        for (_, img) in cache {
-            release(env, img);
-        }
     }
     if !State::get(env).cached_images.contains_key(&name_str) {
         let img = msg![env; this imageWithContentsOfFile:path];
@@ -161,9 +175,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithData:(id)data { // NSData*
+    if data == nil {
+        release(env, this);
+        return nil;
+    }
     let slice = ns_data::to_rust_slice(env, data);
     // TODO: refactor common parts
-    let image = Image::from_bytes(slice).unwrap();
+    let Ok(image) = Image::from_bytes(slice) else {
+        log!("Warning: couldn't decode image data, returning nil");
+        release(env, this);
+        return nil;
+    };
     let cg_image = cg_image::from_image(env, image);
     env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = cg_image;
     this
@@ -206,7 +228,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())drawInRect:(CGRect)rect {
     let context = UIGraphicsGetCurrentContext(env);
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
-    CGContextDrawImage(env, context, rect, image);
+    draw_upright(env, context, rect, image);
 }
 
 - (())drawAtPoint:(CGPoint)point {
@@ -220,7 +242,35 @@ pub const CLASSES: ClassExports = objc_classes! {
         origin: point,
         size: msg![env; this size],
     };
-    CGContextDrawImage(env, context, rect, image);
+    draw_upright(env, context, rect, image);
+}
+
+// Tiles the image over the rect, lined up with the context's origin.
+- (())drawAsPatternInRect:(CGRect)rect {
+    let context = UIGraphicsGetCurrentContext(env);
+    let size: CGSize = msg![env; this size];
+    if context == nil || size.width <= 0.0 || size.height <= 0.0 {
+        return;
+    }
+    let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    CGContextSaveGState(env, context);
+    CGContextClipToRect(env, context, rect);
+    let right = rect.origin.x + rect.size.width;
+    let bottom = rect.origin.y + rect.size.height;
+    let mut y = (rect.origin.y / size.height).floor() * size.height;
+    while y < bottom {
+        let mut x = (rect.origin.x / size.width).floor() * size.width;
+        while x < right {
+            let tile = CGRect {
+                origin: CGPoint { x, y },
+                size,
+            };
+            draw_upright(env, context, tile, image);
+            x += size.width;
+        }
+        y += size.height;
+    }
+    CGContextRestoreGState(env, context);
 }
 
 @end
@@ -290,20 +340,13 @@ fn UIImageWriteToSavedPhotosAlbum(
 /// Helper function to simplify UIImageWriteToSavedPhotosAlbum
 /// Allows several failure points to do an early return
 fn write_to_saved_photos_album_inner(env: &mut Environment, cg_image: CGImageRef) {
-    let (w, h, rgba, stride) = {
-        let img = cg_image::borrow_image(&env.objc, cg_image);
-        let (w_u32, h_u32) = img.dimensions();
-        let stride = w_u32 as usize * 4;
-        let rgba = img.pixels().to_vec();
-        (w_u32 as i32, h_u32 as i32, rgba, stride as i32)
-    };
+    cg_image::refresh(env, cg_image);
+    let img = cg_image::borrow_image(&env.objc, cg_image);
+    let (w, h) = img.dimensions();
+    // Straight alpha, as image files have it.
+    let png_data = img.to_png_straight();
 
-    let mut png_data: Vec<u8> = Vec::new();
-    let ctx_ptr: *mut std::ffi::c_void = (&mut png_data as *mut Vec<u8>).cast();
-
-    let ok = crate::image::write_png(ctx_ptr, w, h, &rgba, stride);
-
-    if ok == 0 {
+    if png_data.is_empty() {
         log!("Warning: UIImageWriteToSavedPhotosAlbum: stb_image_write failed to encode PNG");
         return;
     }
@@ -360,5 +403,41 @@ fn write_to_saved_photos_album_inner(env: &mut Environment, cg_image: CGImageRef
     );
 }
 
-pub const FUNCTIONS: FunctionExports =
-    &[export_c_func!(UIImageWriteToSavedPhotosAlbum(_, _, _, _))];
+/// The image encoded by `encode`, as an autoreleased `NSData`; nil for no
+/// image, or if encoding failed.
+fn representation(env: &mut Environment, image: id, encode: impl FnOnce(&Image) -> Vec<u8>) -> id {
+    if image == nil {
+        return nil;
+    }
+    let cg_image: CGImageRef = msg![env; image CGImage];
+    if cg_image == nil {
+        return nil;
+    }
+    cg_image::refresh(env, cg_image);
+    let bytes = encode(cg_image::borrow_image(&env.objc, cg_image));
+    if bytes.is_empty() {
+        return nil;
+    }
+    let length: GuestUSize = bytes.len().try_into().unwrap();
+    let ptr = env.mem.alloc(length);
+    env.mem
+        .bytes_at_mut(ptr.cast(), length)
+        .copy_from_slice(&bytes);
+    msg_class![env; NSData dataWithBytesNoCopy:ptr length:length]
+}
+
+fn UIImagePNGRepresentation(env: &mut Environment, image: id) -> id {
+    representation(env, image, Image::to_png_straight)
+}
+
+fn UIImageJPEGRepresentation(env: &mut Environment, image: id, quality: CGFloat) -> id {
+    // 0.0 is the most compression, 1.0 the least.
+    let quality = (quality.clamp(0.0, 1.0) * 100.0).round().max(1.0) as i32;
+    representation(env, image, |image| image.to_jpeg(quality))
+}
+
+pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(UIImageWriteToSavedPhotosAlbum(_, _, _, _)),
+    export_c_func!(UIImagePNGRepresentation(_)),
+    export_c_func!(UIImageJPEGRepresentation(_, _)),
+];

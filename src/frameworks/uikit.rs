@@ -21,6 +21,7 @@ pub mod ui_device;
 pub mod ui_event;
 pub mod ui_font;
 pub mod ui_geometry;
+pub mod ui_gesture_recognizer;
 pub mod ui_graphics;
 pub mod ui_image;
 pub mod ui_image_picker_controller;
@@ -47,6 +48,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_device::CLASSES,
         ui_event::CLASSES,
         ui_font::CLASSES,
+        ui_gesture_recognizer::CLASSES,
         ui_image::CLASSES,
         ui_image_picker_controller::CLASSES,
         ui_local_notification::CLASSES,
@@ -61,6 +63,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view::ui_alert_view::CLASSES,
         ui_view::ui_control::CLASSES,
         ui_view::ui_control::ui_button::CLASSES,
+        ui_view::ui_control::ui_date_picker::CLASSES,
         ui_view::ui_control::ui_segmented_control::CLASSES,
         ui_view::ui_control::ui_slider::CLASSES,
         ui_view::ui_control::ui_text_field::CLASSES,
@@ -70,6 +73,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view::ui_navigation_bar::CLASSES,
         ui_view::ui_page_control::CLASSES,
         ui_view::ui_picker_view::CLASSES,
+        ui_view::ui_progress_view::CLASSES,
         ui_view::ui_scroll_view::CLASSES,
         ui_view::ui_scroll_view::ui_table_view::CLASSES,
         ui_view::ui_table_view_cell::CLASSES,
@@ -80,11 +84,14 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view_controller::CLASSES,
         ui_view_controller::ui_navigation_controller::CLASSES,
         ui_view_controller::ui_tab_bar_controller::CLASSES,
+        ui_view_controller::ui_table_view_controller::CLASSES,
     ],
     constant_exports: &[
         ui_application::CONSTANTS,
         ui_device::CONSTANTS,
+        ui_geometry::CONSTANTS,
         ui_view::ui_control::ui_text_field::CONSTANTS,
+        ui_view::ui_scroll_view::ui_text_view::CONSTANTS,
         ui_view::ui_window::CONSTANTS,
     ],
     function_exports: &[
@@ -118,6 +125,9 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::Event;
     use crate::window::TextInputEvent;
 
+    if env.current_thread == 0 {
+        env.main_events_at = Some(Instant::now());
+    }
     // NSRunLoop will never call this function in headless mode.
     while let Some(event) = env.window_mut().pop_event() {
         match event {
@@ -174,14 +184,19 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                             ui_application::notify_will_terminate(env)
                         }));
                         if let Err(e) = res {
-                            // exit() unwinds the app to return to the picker.
-                            if env.return_to_app_picker {
+                            // exit() unwinds the app to return to the picker,
+                            // and dropping a thread unwinds its stack.
+                            if env.return_to_app_picker || env.unwinding_threads {
                                 std::panic::resume_unwind(e);
                             }
                             log!("App crashed while quitting, returning to app picker anyway.");
                         }
                     }
                     env.return_to_app_picker = true;
+                    // Stop now, as iOS ends the app: the rest of this run
+                    // loop turn (accelerometer, timers) would call into what
+                    // the app freed in applicationWillTerminate:.
+                    env.yield_thread(crate::environment::ThreadBlock::NotBlocked);
                 }
             }
             Event::TextInput(text_event) => {
@@ -201,10 +216,26 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                             ui_view::ui_control::ui_text_field::handle_return(env, responder)
                         }
                     }
+                } else if !responder.is_null() {
+                    use ui_view::ui_scroll_view::ui_text_view;
+                    match text_event {
+                        TextInputEvent::Text(text) => {
+                            ui_text_view::handle_text(env, responder, text)
+                        }
+                        TextInputEvent::Backspace => ui_text_view::handle_backspace(env, responder),
+                        TextInputEvent::Return => {
+                            ui_text_view::handle_text(env, responder, "\n".to_string())
+                        }
+                    }
                 }
             }
         }
     }
 
-    ui_accelerometer::handle_accelerometer(env)
+    let touch_due = ui_touch::handle_delayed_touches(env);
+    let accelerometer_due = ui_accelerometer::handle_accelerometer(env);
+    match (touch_due, accelerometer_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }

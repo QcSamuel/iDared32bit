@@ -11,8 +11,9 @@ use super::cg_color_space::{
     CGColorSpaceHostObject, CGColorSpaceRef,
 };
 use super::cg_context::{
-    blend_mode_name, kCGBlendModeClear, kCGBlendModeCopy, kCGBlendModeDarken, kCGBlendModeLighten,
-    kCGBlendModeMultiply, kCGBlendModeNormal, kCGBlendModeScreen, kCGBlendModeSourceAtop,
+    blend_mode_name, kCGBlendModeClear, kCGBlendModeColor, kCGBlendModeCopy, kCGBlendModeDarken,
+    kCGBlendModeHue, kCGBlendModeLighten, kCGBlendModeLuminosity, kCGBlendModeMultiply,
+    kCGBlendModeNormal, kCGBlendModeSaturation, kCGBlendModeScreen, kCGBlendModeSourceAtop,
     kCGBlendModeSourceIn, kCGBlendModeSourceOut, CGBlendMode, CGContextHostObject, CGContextRef,
     CGContextSubclass,
 };
@@ -44,6 +45,8 @@ pub(super) struct CGBitmapContextData {
     color_space: &'static str,
     alpha_info: CGImageAlphaInfo,
     byte_order: CGImageByteOrderInfo,
+    /// Rows in memory from y = 0 down, as UIKit's flipped contexts keep them.
+    top_row_first: bool,
 }
 
 pub fn CGBitmapContextCreate(
@@ -93,6 +96,7 @@ pub fn CGBitmapContextCreate(
             color_space,
             alpha_info: bitmap_info & kCGBitmapAlphaInfoMask,
             byte_order: bitmap_info & kCGBitmapByteOrderMask,
+            top_row_first: false,
         }),
         // TODO: is this the correct default?
         rgb_fill_color: (0.0, 0.0, 0.0, 0.0),
@@ -102,6 +106,7 @@ pub fn CGBitmapContextCreate(
         transform: CGAffineTransformIdentity,
         blend_mode: kCGBlendModeNormal,
         text_transform: None,
+        text_position: CGPoint { x: 0.0, y: 0.0 },
         state_stack: Vec::new(),
         line_cap: kCGLineCapButt,
         line_width: 1.0,
@@ -110,6 +115,7 @@ pub fn CGBitmapContextCreate(
         stroke_color_space: kCGColorSpaceModelMonochrome,
         path: tiny_skia::PathBuilder::new(),
         clip: None,
+        should_antialias: true,
     };
     let isa = env
         .objc
@@ -341,6 +347,25 @@ fn blend_premultiplied(
         ),
         kCGBlendModeSourceOut => ((0.0, 0.0, 0.0), true, false, fg.3 * neg_bg_a),
         kCGBlendModeSourceAtop => ((bg.3 * fg.0, bg.3 * fg.1, bg.3 * fg.2), false, true, bg.3),
+        kCGBlendModeHue | kCGBlendModeSaturation | kCGBlendModeColor | kCGBlendModeLuminosity => {
+            // These work on straight colors.
+            let straight = |c: (f32, f32, f32, f32)| {
+                if c.3 == 0.0 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    (c.0 / c.3, c.1 / c.3, c.2 / c.3)
+                }
+            };
+            let (cb, cs) = (straight(bg), straight(fg));
+            let b = match blend_mode {
+                kCGBlendModeHue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+                kCGBlendModeSaturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+                kCGBlendModeColor => set_lum(cs, lum(cb)),
+                _ => set_lum(cb, lum(cs)),
+            };
+            let a = fg.3 * bg.3;
+            ((a * b.0, a * b.1, a * b.2), true, true, standard_alpha)
+        }
         _ => unimplemented!(
             "blend mode {} / {}",
             blend_mode,
@@ -357,6 +382,52 @@ fn blend_premultiplied(
         fg.2 * fg_out + blend_res.2 + bg.2 * bg_out,
         new_a,
     )
+}
+
+// Helpers for the non-separable blend modes, from the same spec.
+type Rgb = (f32, f32, f32);
+fn lum(c: Rgb) -> f32 {
+    0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2
+}
+fn clip_color(c: Rgb) -> Rgb {
+    let l = lum(c);
+    let n = c.0.min(c.1).min(c.2);
+    let x = c.0.max(c.1).max(c.2);
+    let f = |v: f32| {
+        let v = if n < 0.0 {
+            l + (v - l) * l / (l - n)
+        } else {
+            v
+        };
+        if x > 1.0 {
+            l + (v - l) * (1.0 - l) / (x - l)
+        } else {
+            v
+        }
+    };
+    (f(c.0), f(c.1), f(c.2))
+}
+fn set_lum(c: Rgb, l: f32) -> Rgb {
+    let d = l - lum(c);
+    clip_color((c.0 + d, c.1 + d, c.2 + d))
+}
+fn sat(c: Rgb) -> f32 {
+    c.0.max(c.1).max(c.2) - c.0.min(c.1).min(c.2)
+}
+fn set_sat(c: Rgb, s: f32) -> Rgb {
+    let (n, x) = (c.0.min(c.1).min(c.2), c.0.max(c.1).max(c.2));
+    let f = |v: f32| {
+        if x == n {
+            0.0
+        } else if v == x {
+            s
+        } else if v == n {
+            0.0
+        } else {
+            (v - n) * s / (x - n)
+        }
+    };
+    (f(c.0), f(c.1), f(c.2))
 }
 
 /// per component offsets (r, g, b, a)
@@ -445,7 +516,11 @@ fn put_pixel(
 
     // CG's co-ordinate system puts the origin in the bottom-left corner, but it
     // *seems* like the rows are nonetheless in top-to-bottom order?
-    let y = data.height - 1 - y;
+    let y = if data.top_row_first {
+        y
+    } else {
+        data.height - 1 - y
+    };
 
     let pixel_size = bytes_per_pixel(data);
     let first_component_idx = (y * data.bytes_per_row + x * pixel_size) as usize;
@@ -470,9 +545,11 @@ fn put_pixel(
                 pixel.2,
                 pixel.3 + bg_pixel.3 * (1.0 - pixel.3),
             ),
+            // No alpha channel: the bitmap is opaque, so blend with the
+            // source premultiplied; the result's alpha is dropped.
             _ => {
-                assert_eq!(blend_mode, kCGBlendModeNormal); // TODO
-                pixel
+                let (r, g, b, a) = pixel;
+                blend_premultiplied(bg_pixel, (r * a, g * a, b * a, a), blend_mode)
             }
         }
     } else {
@@ -706,6 +783,7 @@ fn test_iter_transformed_pixels() {
                 color_space: "kCGColorSpaceGenericRGB",
                 alpha_info: 0,
                 byte_order: kCGImageByteOrderDefault,
+                top_row_first: false,
             },
             rgb_fill_color: (0.0, 0.0, 0.0, 0.0),
             blend_mode: kCGBlendModeNormal,
@@ -820,6 +898,7 @@ pub(super) fn draw_image(
     rect: CGRect,
     image: CGImageRef,
 ) {
+    let is_mask = cg_image::is_mask(&env.objc, image);
     let image = cg_image::borrow_image(&env.objc, image);
 
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
@@ -852,6 +931,12 @@ pub(super) fn draw_image(
         let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
         // FIXME: might need alpha format conversion here
         if let Some(color) = image.get_pixel((texel_x, texel_y)) {
+            let color = if is_mask {
+                let coverage = (color.3 * 255.0).round() as u8;
+                drawer.with_coverage(drawer.rgb_fill_color(), coverage)
+            } else {
+                color
+            };
             drawer.put_pixel((x, y), color, /* blend: */ true)
         }
     }
@@ -864,6 +949,15 @@ pub(super) fn draw_image(
     //  ),
     //  &drawer.pixels
     //);
+}
+
+/// Keeps the context's rows from y = 0 down in memory. A layer's drawing
+/// is in UIKit's co-ordinates, so this lays its memory out as iOS does, top
+/// row first, for games that write the pixels themselves.
+pub fn set_top_row_first(objc: &mut ObjC, context: CGContextRef) {
+    let host_obj = objc.borrow_mut::<CGContextHostObject>(context);
+    let CGContextSubclass::CGBitmapContext(ref mut bitmap_data) = host_obj.subclass;
+    bitmap_data.top_row_first = true;
 }
 
 #[allow(rustdoc::broken_intra_doc_links)] // https://github.com/rust-lang/rust/issues/83049
@@ -898,11 +992,12 @@ pub(super) fn draw_path(
     stroke: bool,
 ) {
     let host_obj = env.objc.borrow::<CGContextHostObject>(context);
-    let (transform, line_width, line_cap, stroke_color) = (
+    let (transform, line_width, line_cap, stroke_color, anti_alias) = (
         host_obj.transform,
         host_obj.line_width,
         host_obj.line_cap,
         host_obj.rgb_stroke_color,
+        host_obj.should_antialias,
     );
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let Some(mut mask) = tiny_skia::Mask::new(drawer.width(), drawer.height()) else {
@@ -924,12 +1019,20 @@ pub(super) fn draw_path(
             dash: None,
         };
         let ts = to_skia_transform(transform);
-        let Some(path) = ts
-            .invert()
-            .and_then(|inverse| path.clone().transform(inverse))
-            .and_then(|path| path.stroke(&style, drawer.transform_scale()))
-            .and_then(|path| path.transform(ts))
-        else {
+        // Zero width draws the thinnest line: one pixel, in device space.
+        let stroked = if line_width == 0.0 {
+            let style = tiny_skia::Stroke {
+                width: 1.0,
+                ..style
+            };
+            path.stroke(&style, 1.0)
+        } else {
+            ts.invert()
+                .and_then(|inverse| path.clone().transform(inverse))
+                .and_then(|path| path.stroke(&style, drawer.transform_scale()))
+                .and_then(|path| path.transform(ts))
+        };
+        let Some(path) = stroked else {
             return;
         };
         (path, drawer.color_for_drawing(stroke_color))
@@ -939,7 +1042,7 @@ pub(super) fn draw_path(
     mask.fill_path(
         &path,
         tiny_skia::FillRule::Winding,
-        /* anti_alias: */ true,
+        anti_alias,
         tiny_skia::Transform::identity(),
     );
     drawer.fill_mask(&mask, color);

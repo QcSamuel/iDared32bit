@@ -33,7 +33,7 @@ use crate::objc::{
     HostObject, NSZonePtr, ObjC, TrivialHostObject,
 };
 use crate::{fs, Environment};
-use encoding_rs::{EUC_KR, SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{EUC_KR, MACINTOSH, SHIFT_JIS, WINDOWS_1252};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
@@ -74,6 +74,7 @@ const C_STRING_FRIENDLY_ENCODINGS: &[NSStringEncoding] = &[
     NSMacOSRomanStringEncoding,
     NSISOLatin1StringEncoding,
     NSDOSKoreanStringEncoding,
+    NSShiftJISStringEncoding,
 ];
 
 pub const NSMaximumStringLength: NSUInteger = (i32::MAX - 1) as _;
@@ -81,6 +82,8 @@ pub const NSMaximumStringLength: NSUInteger = (i32::MAX - 1) as _;
 #[derive(Default)]
 pub struct State {
     static_str_pool: HashMap<&'static str, id>,
+    /// For `__CFStringMakeConstantString`.
+    constant_str_pool: HashMap<String, id>,
 }
 impl State {
     fn get(env: &mut Environment) -> &mut Self {
@@ -604,6 +607,22 @@ pub const CLASSES: ClassExports = objc_classes! {
         let string = to_rust_string(env, this);
         assert!(string.as_bytes().iter().all(|byte| byte.is_ascii())); // TODO
         string.len().try_into().unwrap()
+    } else if matches!(
+        encoding,
+        NSUTF16StringEncoding
+            | NSUTF16LittleEndianStringEncoding
+            | NSUTF16BigEndianStringEncoding
+    ) {
+        let len: NSUInteger = msg![env; this length];
+        len * 2
+    } else if matches!(
+        encoding,
+        NSUTF32StringEncoding
+            | NSUTF32LittleEndianStringEncoding
+            | NSUTF32BigEndianStringEncoding
+    ) {
+        let string = to_rust_string(env, this);
+        (string.chars().count() * 4).try_into().unwrap()
     } else {
         unimplemented!("lengthOfBytesUsingEncoding: {}", encoding)
     }
@@ -853,7 +872,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         (num, digits)
     }
 
-    assert_ne!(other, nil);
+    // Apple says nil is undefined, but games do it (e.g. comparing an XML
+    // element name not yet seen): it's ordered as the empty string.
+    if other == nil {
+        let this = ours(env, this);
+        let empty = env.objc.borrow::<StringHostObject>(this).iter_code_units().next().is_none();
+        return if empty { NSOrderedSame } else { NSOrderedDescending };
+    }
 
     let this = ours(env, this);
     let other = ours(env, other);
@@ -1031,10 +1056,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         NSUTF8StringEncoding => {
             string.as_bytes().to_vec()
         },
-        // Plain UTF-16 is the device's byte order, with no byte order mark.
+        // Plain UTF-16 and UTF-32 are the device's byte order, with no byte
+        // order mark.
         NSUTF16StringEncoding | NSUTF16LittleEndianStringEncoding => string.encode_utf16().flat_map(u16::to_le_bytes).collect(),
         NSUTF16BigEndianStringEncoding => string.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-        NSUTF32LittleEndianStringEncoding => string.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
+        NSUTF32StringEncoding | NSUTF32LittleEndianStringEncoding => string.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
         NSUTF32BigEndianStringEncoding => string.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
         NSDOSKoreanStringEncoding => match encode_korean(&string) {
             Some(bytes) => bytes,
@@ -1045,7 +1071,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let null_size: GuestUSize = match encoding {
         NSUTF8StringEncoding | NSASCIIStringEncoding | NSMacOSRomanStringEncoding | NSISOLatin1StringEncoding | NSDOSKoreanStringEncoding => 1,
         NSUTF16StringEncoding | NSUTF16LittleEndianStringEncoding | NSUTF16BigEndianStringEncoding => 2,
-        NSUTF32LittleEndianStringEncoding | NSUTF32BigEndianStringEncoding => 4,
+        NSUTF32StringEncoding | NSUTF32LittleEndianStringEncoding | NSUTF32BigEndianStringEncoding => 4,
         _ => unimplemented!()
     };
     let bytes_size = bytes.len() as GuestUSize;
@@ -1077,6 +1103,27 @@ pub const CLASSES: ClassExports = objc_classes! {
             res_utf16.push(c);
         }
     });
+
+    let res = msg_class![env; _touchHLE_NSString alloc];
+    *env.objc.borrow_mut(res) = StringHostObject::Utf16(res_utf16);
+    autorelease(env, res)
+}
+
+- (id)stringByPaddingToLength:(NSUInteger)new_length
+                   withString:(id)pad_string // NSString*
+              startingAtIndex:(NSUInteger)pad_index {
+    let mut res_utf16: Utf16String = Vec::with_capacity(new_length as usize);
+    for_each_code_unit(env, this, |idx, c| {
+        if idx < new_length {
+            res_utf16.push(c);
+        }
+    });
+    let mut pad_utf16: Utf16String = Vec::new();
+    for_each_code_unit(env, pad_string, |_, c| pad_utf16.push(c));
+    // iOS raises an NSRangeException for this.
+    assert!((pad_index as usize) < pad_utf16.len());
+    let missing = new_length as usize - res_utf16.len();
+    res_utf16.extend(pad_utf16.iter().cycle().skip(pad_index as usize).take(missing));
 
     let res = msg_class![env; _touchHLE_NSString alloc];
     *env.objc.borrow_mut(res) = StringHostObject::Utf16(res_utf16);
@@ -1153,8 +1200,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let left: id = msg![env; this substringToIndex:loc];
     let middle: id = msg![env; this substringWithRange:range];
     let right: id = msg![env; this substringFromIndex:(loc + len)];
-    let new_middle: id = string_by_replacing_occurrences_inner(env, middle, target, replacement, options);
+    let (new_middle, _) =
+        string_by_replacing_occurrences_inner(env, middle, target, replacement, options);
     let res: id = msg![env; left stringByAppendingString:new_middle];
+    msg![env; res stringByAppendingString:right]
+}
+
+- (id)stringByReplacingCharactersInRange:(NSRange)range
+                              withString:(id)replacement { // NSString*
+    let loc = range.location;
+    let left: id = msg![env; this substringToIndex:loc];
+    let right: id = msg![env; this substringFromIndex:(loc + range.length)];
+    let res: id = msg![env; left stringByAppendingString:replacement];
     msg![env; res stringByAppendingString:right]
 }
 
@@ -1410,6 +1467,40 @@ pub const CLASSES: ClassExports = objc_classes! {
     ui_font::draw_at_point(env, font, &text, point, Some((width, line_break_mode)))
 }
 
+- (CGSize)drawAtPoint:(CGPoint)point
+             forWidth:(CGFloat)width
+             withFont:(id)font // UIFont*
+             fontSize:(CGFloat)font_size
+        lineBreakMode:(UILineBreakMode)line_break_mode
+   baselineAdjustment:(NSInteger)baseline_adjustment { // UIBaselineAdjustment
+    // The text is drawn smaller, then moved so its baselines (0) or
+    // centres (1) line up with the full-size font's; 2 is none (top).
+    let small_font: id = msg![env; font fontWithSize:font_size];
+    let offset: CGFloat = match baseline_adjustment {
+        0 => {
+            let full: CGFloat = msg![env; font ascender];
+            let small: CGFloat = msg![env; small_font ascender];
+            full - small
+        }
+        1 => {
+            let height = |env: &mut Environment, font: id| -> CGFloat {
+                let ascender: CGFloat = msg![env; font ascender];
+                let descender: CGFloat = msg![env; font descender];
+                ascender - descender
+            };
+            (height(env, font) - height(env, small_font)) / 2.0
+        }
+        _ => 0.0,
+    };
+    let point = CGPoint {
+        x: point.x,
+        y: point.y + offset,
+    };
+    // TODO: avoid copy
+    let text = to_rust_string(env, this);
+    ui_font::draw_at_point(env, small_font, &text, point, Some((width, line_break_mode)))
+}
+
 - (CGSize)drawInRect:(CGRect)rect
             withFont:(id)font { // UIFont*
     msg![env; this drawInRect:rect
@@ -1473,18 +1564,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (NSInteger)integerValue {
     msg![env; this intValue]
 }
+- (bool)boolValue {
+    let string = to_rust_string(env, this);
+    let string = string.trim_start_matches(|c: char| {
+        c.is_ascii_whitespace() || c == '-' || c == '+' || c == '0'
+    });
+
+    let matching_values = "YyTt123456789";
+    string.chars()
+        .next()
+        .map(|c| matching_values.contains(c))
+        .unwrap_or(false)
+}
+
 - (i32)intValue {
-    let st = to_rust_string(env, this);
-    let st = st.trim_start();
-    let mut cutoff = st.len();
-    for (i, c) in st.char_indices() {
-        if !c.is_ascii_digit() && c != '+' && c != '-' {
-            cutoff = i;
-            break;
-        }
-    }
-    // TODO: handle over/underflow properly
-    st[..cutoff].parse().unwrap_or(0)
+    // INT_MAX or INT_MIN on overflow.
+    let value = integer_value(&to_rust_string(env, this));
+    value.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+- (i64)longLongValue {
+    integer_value(&to_rust_string(env, this))
 }
 
 - (id)lowercaseString {
@@ -1501,13 +1601,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, res)
 }
 
+// For every string class, mutable or a game's own, as it's written as text.
+- (())encodeWithCoder:(id)coder {
+    let string = to_rust_string(env, this);
+
+    // TODO: use some kind of substitution instead?
+    // See "Making Substitutions During Coding" in the doc https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Archiving/Articles/codingobjects.html
+    set_value_to_encode_for_current_key(env, coder, plist::Value::String(string.to_string()));
+}
+
 @end
 
-// NSMutableString is an abstract class. A subclass must everything
-// NSString provides, plus:
-// - (void)replaceCharactersInRange:(NSRange)range withString:(NSString)string;
-// Note that it inherits from NSString, so we must ensure we override any
-// default methods that would be inappropriate for mutability.
 @implementation NSMutableString: NSString
 
 + (id)allocWithZone:(NSZonePtr)zone {
@@ -1563,6 +1667,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     let res: id = msg![env; left stringByAppendingString:a_string];
     let res: id = msg![env; res stringByAppendingString:right];
     () = msg![env; this setString:res];
+}
+
+- (NSUInteger)replaceOccurrencesOfString:(id)target // NSString*
+                              withString:(id)replacement // NSString*
+                                 options:(NSStringCompareOptions)options
+                                   range:(NSRange)range {
+    let end = range.location + range.length;
+    let left: id = msg![env; this substringToIndex:(range.location)];
+    let middle: id = msg![env; this substringWithRange:range];
+    let right: id = msg![env; this substringFromIndex:end];
+    let (new_middle, count) =
+        string_by_replacing_occurrences_inner(env, middle, target, replacement, options);
+    let res: id = msg![env; left stringByAppendingString:new_middle];
+    let res: id = msg![env; res stringByAppendingString:right];
+    () = msg![env; this setString:res];
+    count
 }
 
 - (())deleteCharactersInRange:(NSRange)range {
@@ -1623,20 +1743,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, this);
     new_str
 }
-- (())encodeWithCoder:(id)coder {
-    let string = to_rust_string(env, this);
-    assert!(string.as_bytes().iter().all(|byte| byte.is_ascii())); // TODO
-
-    // TODO: use some kind of substitution instead?
-    // See "Making Substitutions During Coding" in the doc https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Archiving/Articles/codingobjects.html
-    set_value_to_encode_for_current_key(env, coder, plist::Value::String(string.to_string()));
-}
-
 - (id)initWithData:(id)data // NSData *
           encoding:(NSStringEncoding)encoding {
+    // As on iOS, nil data (no bytes, length 0) gives an empty string, not
+    // nil: games pass a failed download's result straight to C strings.
     if data == nil {
-        release(env, this);
-        return nil;
+        let empty = get_static_str(env, "");
+        return msg![env; this initWithString:empty];
     }
     let bytes: ConstVoidPtr = msg![env; data bytes];
     let bytes: ConstPtr<u8> = bytes.cast();
@@ -1676,8 +1789,41 @@ pub const CLASSES: ClassExports = objc_classes! {
                         encoding:NSUTF16StringEncoding]
 }
 
+- (id)initWithCharactersNoCopy:(MutPtr<unichar>)characters
+                        length:(NSUInteger)len
+                  freeWhenDone:(bool)free_when_done {
+    let res: id = msg![env; this initWithCharacters:(characters.cast_const())
+                                             length:len];
+    // Our strings keep their own copy, so the buffer can go now.
+    if free_when_done {
+        env.mem.free(characters.cast_void());
+    }
+    res
+}
+
+- (id)initWithBytesNoCopy:(crate::mem::MutVoidPtr)bytes
+                   length:(NSUInteger)len
+                 encoding:(NSStringEncoding)encoding
+             freeWhenDone:(bool)free_when_done {
+    let res: id = msg![env; this initWithBytes:(bytes.cast_const().cast::<u8>())
+                                        length:len
+                                      encoding:encoding];
+    // Our strings keep their own copy, so the buffer can go now.
+    if free_when_done {
+        env.mem.free(bytes);
+    }
+    res
+}
+
 - (id)initWithString:(id)string { // NSString *
-    // TODO: optimize for more common cases (or maybe just call copy?)
+    // As on iOS, an immutable string gives itself, like `copy`. Some games
+    // keep the result of `stringWithString:` without retaining it.
+    let class: Class = msg![env; string class];
+    let mutable = env.objc.get_known_class("NSMutableString", &mut env.mem);
+    if string != nil && !env.objc.class_is_subclass_of(class, mutable) {
+        release(env, this);
+        return msg![env; string copy];
+    }
     let mut code_units = Vec::new();
     for_each_code_unit(env, string, |_, c| code_units.push(c));
     *env.objc.borrow_mut(this) = StringHostObject::Utf16(code_units);
@@ -1758,19 +1904,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     path.starts_with('/') || path.starts_with('~')
 }
 
-
-- (bool)boolValue {
-    let string = to_rust_string(env, this);
-    let string = string.trim_start_matches(|c: char| {
-        c.is_ascii_whitespace() || c == '-' || c == '+' || c == '0'
-    });
-
-    let matching_values = "YyTt123456789";
-    string.chars()
-        .next()
-        .map(|c| matching_values.contains(c))
-        .unwrap_or(false)
-}
 
 - (id)dataUsingEncoding:(NSStringEncoding)encoding
    allowLossyConversion:(bool)lossy {
@@ -1912,6 +2045,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+- (id)initWithContentsOfFile:(id)path // NSString*
+                    encoding:(NSStringEncoding)encoding
+                       error:(MutPtr<id>)error { // NSError**
+    let string: id = msg_class![env; _touchHLE_NSString alloc];
+    let string: id = msg![env; string initWithContentsOfFile:path encoding:encoding error:error];
+    if string == nil {
+        release(env, this);
+        return nil;
+    }
+    () = msg![env; this setString:string];
+    release(env, string);
+    this
+}
+
 - (id)initWithFormat:(id)format, // NSString*
                      ...args {
     init_with_format_inner(env, this, format, args.start())
@@ -1985,24 +2132,23 @@ fn data_using_encoding_lossy_inner(
     encoding: NSStringEncoding,
     lossy: bool,
 ) -> id {
-    if lossy {
-        log!(
-            "Warning: ignoring allowLossyConversion for '{}'",
-            to_rust_string(env, this)
-        );
-    }
-    assert!(
-        encoding == NSUTF8StringEncoding
-            || encoding == NSASCIIStringEncoding
-            || encoding == NSISOLatin1StringEncoding
-    );
-
     let string = to_rust_string(env, this);
-    if encoding == NSASCIIStringEncoding || encoding == NSISOLatin1StringEncoding {
-        assert!(string.as_bytes().iter().all(|byte| byte.is_ascii()));
+    // Plain UTF-16 and UTF-32 start with a byte order mark, as on iOS.
+    let mut bytes = match encoding {
+        NSUTF16StringEncoding | NSUTF32StringEncoding => encode_char('\u{FEFF}', encoding).unwrap(),
+        _ => Vec::new(),
+    };
+    for c in string.chars() {
+        match encode_char(c, encoding) {
+            Some(encoded) => bytes.extend(encoded),
+            None if lossy => bytes.extend(encode_char('?', encoding).unwrap()),
+            None => return nil,
+        }
     }
-    let c_string = env.mem.alloc_and_write_cstr(string.as_bytes());
-    let length: NSUInteger = (string.len() + 1).try_into().unwrap();
+    // The data doesn't include it, but a null byte follows, as some games
+    // may read the bytes as a C string.
+    let c_string = env.mem.alloc_and_write_cstr(&bytes);
+    let length: NSUInteger = bytes.len().try_into().unwrap();
 
     msg_class![env; NSData dataWithBytesNoCopy:(c_string.cast_void()) length:length]
 }
@@ -2030,11 +2176,16 @@ pub fn register_constant_strings(bin: &MachO, mem: &mut Mem, objc: &mut ObjC) {
         // 0x7d0.
         // See https://lists.llvm.org/pipermail/cfe-dev/2008-August/002518.html
         let (host_object, class_name) = if flags == 0x7C8 {
-            // ASCII
-            let decoded = std::str::from_utf8(mem.bytes_at(bytes, length)).unwrap();
+            // 8-bit: ASCII, or Mac OS Roman (iPhone OS's system encoding)
+            // from sources not saved as UTF-8.
+            let raw = mem.bytes_at(bytes, length);
+            let decoded = match std::str::from_utf8(raw) {
+                Ok(decoded) => decoded.to_owned(),
+                Err(_) => MACINTOSH.decode_without_bom_handling(raw).0.into_owned(),
+            };
 
             (
-                StringHostObject::Utf8(Cow::Owned(String::from(decoded))),
+                StringHostObject::Utf8(Cow::Owned(decoded)),
                 "_touchHLE_NSString_CFConstantString_UTF8",
             )
         } else if flags == 0x7D0 {
@@ -2062,6 +2213,34 @@ pub fn register_constant_strings(bin: &MachO, mem: &mut Mem, objc: &mut ObjC) {
 
 /// Shortcut for host code: get an NSString corresponding to a `&'static str`,
 /// which does not have to be released and is never deallocated.
+/// For `intValue` and `longLongValue`: leading whitespace, an optional sign,
+/// then digits up to the first non-digit; LLONG_MAX or LLONG_MIN on
+/// overflow, 0 for no digits.
+fn integer_value(st: &str) -> i64 {
+    let st = st.trim_start();
+    let (negative, digits) = match st.as_bytes().first() {
+        Some(b'-') => (true, &st[1..]),
+        Some(b'+') => (false, &st[1..]),
+        _ => (false, st),
+    };
+    let mut value: i64 = 0;
+    for d in digits.bytes().take_while(u8::is_ascii_digit) {
+        let d = i64::from(d - b'0');
+        let next = value.checked_mul(10).and_then(|v| {
+            if negative {
+                v.checked_sub(d)
+            } else {
+                v.checked_add(d)
+            }
+        });
+        let Some(next) = next else {
+            return if negative { i64::MIN } else { i64::MAX };
+        };
+        value = next;
+    }
+    value
+}
+
 pub fn get_static_str(env: &mut Environment, from: &'static str) -> id {
     if let Some(&existing) = State::get(env).static_str_pool.get(from) {
         existing
@@ -2080,6 +2259,25 @@ pub fn from_rust_string(env: &mut Environment, from: String) -> id {
     let host_object: &mut StringHostObject = env.objc.borrow_mut(string);
     *host_object = StringHostObject::Utf8(Cow::Owned(from));
     string
+}
+
+/// The never-freed string `__CFStringMakeConstantString` (`CFSTR()` without
+/// compiler support) gives for a C string, the same one for equal contents.
+pub fn get_constant_str(env: &mut Environment, c_string: ConstPtr<u8>) -> id {
+    let bytes = env.mem.cstr_at(c_string);
+    // Non-UTF-8 bytes are taken as Mac OS Roman, which, as elsewhere here,
+    // is read as Latin-1.
+    let string = match std::str::from_utf8(bytes) {
+        Ok(string) => string.to_owned(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    };
+    if let Some(&existing) = State::get(env).constant_str_pool.get(&string) {
+        return existing;
+    }
+    let new = msg_class![env; _touchHLE_NSString_Static alloc];
+    *env.objc.borrow_mut(new) = StringHostObject::Utf8(Cow::Owned(string.clone()));
+    State::get(env).constant_str_pool.insert(string, new);
+    new
 }
 
 /// Shortcut for host code, roughly equivalent to
@@ -2370,6 +2568,18 @@ mod ns_string_tests {
         assert!(line_range_helper(&str5, range(6, 1), true, true) == (5, 7, 6));
         assert!(line_range_helper(&str5, range(4, 1), true, true) == (0, 5, 4));
     }
+
+    #[test]
+    fn integer_value_tests() {
+        assert_eq!(integer_value("  123abc"), 123);
+        assert_eq!(integer_value("-42"), -42);
+        assert_eq!(integer_value("+7"), 7);
+        assert_eq!(integer_value(""), 0);
+        assert_eq!(integer_value("abc"), 0);
+        assert_eq!(integer_value("12-3"), 12);
+        assert_eq!(integer_value("9223372036854775808"), i64::MAX);
+        assert_eq!(integer_value("-99999999999999999999"), i64::MIN);
+    }
 }
 
 /// Helper function to get bytes of a string in the specified NSStringEncoding.
@@ -2390,6 +2600,16 @@ pub fn get_bytes_buffer_inner(
     encoding: NSStringEncoding,
     include_null_terminator: bool,
 ) -> bool {
+    // UTF-16 and UTF-32 end with a null code unit, not a null byte.
+    let null_size = match encoding {
+        NSUTF16StringEncoding
+        | NSUTF16LittleEndianStringEncoding
+        | NSUTF16BigEndianStringEncoding => 2,
+        NSUTF32StringEncoding
+        | NSUTF32LittleEndianStringEncoding
+        | NSUTF32BigEndianStringEncoding => 4,
+        _ => 1,
+    };
     // TODO: other encodings
     assert!(
         encoding == NSUTF8StringEncoding
@@ -2397,16 +2617,24 @@ pub fn get_bytes_buffer_inner(
             || encoding == NSMacOSRomanStringEncoding
             || encoding == NSISOLatin1StringEncoding
             || encoding == NSDOSKoreanStringEncoding
+            || null_size > 1
     );
 
     let src = to_rust_string(env, str);
     let korean;
+    let wide: Vec<u8>;
     let src_bytes = if encoding == NSDOSKoreanStringEncoding {
         let Some(bytes) = encode_korean(&src) else {
             return false;
         };
         korean = bytes;
         &korean[..]
+    } else if null_size > 1 {
+        wide = src
+            .chars()
+            .flat_map(|c| encode_char(c, encoding).unwrap())
+            .collect();
+        &wide[..]
     } else {
         src.as_bytes()
     };
@@ -2420,7 +2648,7 @@ pub fn get_bytes_buffer_inner(
     }
     let dest = env.mem.bytes_at_mut(buffer, buffer_size);
     let src_len = if include_null_terminator {
-        src_bytes.len() + 1
+        src_bytes.len() + null_size
     } else {
         src_bytes.len()
     };
@@ -2429,7 +2657,7 @@ pub fn get_bytes_buffer_inner(
     }
 
     let iter: Box<dyn Iterator<Item = &u8>> = if include_null_terminator {
-        Box::new(src_bytes.iter().chain(b"\0".iter()))
+        Box::new(src_bytes.iter().chain(&[0u8; 4][..null_size]))
     } else {
         Box::new(src_bytes.iter())
     };
@@ -2442,14 +2670,14 @@ pub fn get_bytes_buffer_inner(
 
 /// Helper function used by
 /// `[NSString stringByReplacingOccurrencesOfString:withString:options:range:]`
-/// method.
+/// method. Also returns how many occurrences were replaced.
 fn string_by_replacing_occurrences_inner(
     env: &mut Environment,
     source: id,      // NSString *
     target: id,      // NSString *
     replacement: id, // NSString *
     options: NSStringCompareOptions,
-) -> id {
+) -> (id, NSUInteger) {
     let source = ours(env, source);
     let target = ours(env, target);
     let replacement = ours(env, replacement);
@@ -2469,20 +2697,24 @@ fn string_by_replacing_occurrences_inner(
     // Zero-length target case
     if target_iter.clone().next().is_none() {
         let res = msg![env; source copy];
-        return autorelease(env, res);
+        return (autorelease(env, res), 0);
     }
 
-    let case_insensitive = match options {
-        0 => false, // No options mean literal match
+    // Matching is always literal here, and NSNumericSearch only changes how
+    // numbers compare, not what a search finds.
+    let case_insensitive = match options & !(NSLiteralSearch | NSNumericSearch) {
+        0 => false,
         NSCaseInsensitiveSearch => true,
-        _ => unimplemented!(),
+        _ => unimplemented!("options {:#x}", options),
     };
 
     let mut result: Utf16String = Vec::new();
+    let mut count = 0;
     loop {
         if let Some(new_main_iter) = main_iter.strip_prefix(&target_iter, case_insensitive) {
             // matched target, replace it
             result.extend(replacement_iter.clone());
+            count += 1;
             main_iter = new_main_iter;
         } else {
             // no match, copy as normal
@@ -2498,7 +2730,7 @@ fn string_by_replacing_occurrences_inner(
     // worth the effort, but it's an interesting question.
     let result_ns_string = msg_class![env; _touchHLE_NSString alloc];
     *env.objc.borrow_mut(result_ns_string) = StringHostObject::Utf16(result);
-    autorelease(env, result_ns_string)
+    (autorelease(env, result_ns_string), count)
 }
 
 /// A string in code page 949, or [None] if it has characters that can't be

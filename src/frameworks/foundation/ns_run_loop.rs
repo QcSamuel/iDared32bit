@@ -8,10 +8,11 @@
 //! Resources:
 //! - Apple's [Threading Programming Guide](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/Introduction/Introduction.html)
 
-use super::{ns_string, ns_timer, NSTimeInterval};
+use super::{ns_string, ns_timer, NSTimeInterval, NSUInteger};
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::environment::ThreadId;
 use crate::frameworks::audio_toolbox::audio_queue::{handle_audio_queue, AudioQueueRef};
+use crate::frameworks::audio_toolbox::audio_services;
 use crate::frameworks::audio_toolbox::audio_unit::{render_audio_unit, AudioUnit};
 use crate::frameworks::core_animation::ca_transaction;
 use crate::frameworks::core_foundation::cf_run_loop::{
@@ -21,8 +22,8 @@ use crate::frameworks::{core_animation, media_player, uikit};
 use crate::libc::semaphore::{host_create_semaphore, sem_post, sem_t};
 use crate::mem::MutPtr;
 use crate::objc::{
-    id, msg, msg_class, msg_send, msg_send_no_type_checking, nil, objc_classes, release, retain,
-    Class, ClassExports, HostObject, SEL,
+    autorelease, id, msg, msg_class, msg_send, msg_send_no_type_checking, nil, objc_classes,
+    release, retain, Class, ClassExports, HostObject, SEL,
 };
 use crate::Environment;
 use std::collections::VecDeque;
@@ -62,6 +63,9 @@ struct NSRunLoopHostObject {
     timers: Vec<id>,
     /// Strong references to `NSPort*`, in the order they were added.
     ports: Vec<id>,
+    /// Strong references to `CFRunLoopSourceRef`s. Nothing can signal them
+    /// (no `CFRunLoopSourceSignal`), so like ports they only keep it running.
+    sources: Vec<id>,
     /// Set by `CFRunLoopStop`, cleared when the run loop stops.
     stopped: bool,
 }
@@ -116,10 +120,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         ns_string::to_rust_string(env, mode),
     );
 
+    // Already added: nothing to do, as on iOS. (Modes aren't kept apart.)
+    if env.objc.borrow::<NSRunLoopHostObject>(this).timers.contains(&timer) {
+        return;
+    }
     retain(env, timer);
 
     let host_object = env.objc.borrow_mut::<NSRunLoopHostObject>(this);
-    assert!(!host_object.timers.contains(&timer)); // TODO: what do we do here?
     host_object.timers.push(timer);
     ns_timer::set_run_loop(env, timer, this);
 }
@@ -147,6 +154,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+// TODO: order (requests run in the order they're made) and modes (there's
+// only one).
+- (())performSelector:(SEL)sel
+                target:(id)target
+              argument:(id)arg
+                 order:(NSUInteger)_order
+                 modes:(id)_modes { // NSArray*
+    add_perform_request(env, this, target, sel, arg, None, false);
+}
+
 - (())run {
     // Like Apple's, CFRunLoopStop doesn't end this, it just runs again.
     loop {
@@ -171,6 +188,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let has_sources = env.current_thread == 0
         || !host_object.timers.is_empty()
         || !host_object.ports.is_empty()
+        || !host_object.sources.is_empty()
         || !host_object.selector_objects.is_empty()
         || !host_object.audio_queues.is_empty()
         || !host_object.audio_units.is_empty();
@@ -263,8 +281,11 @@ pub(super) fn remove_timer(env: &mut Environment, run_loop: id, timer: id) {
         }
     }
     assert!(release_count == 1); // TODO?
+
+    // Autoreleased, as on iOS: games often invalidate a timer they don't
+    // retain twice in a row (e.g. [timer invalidate]; self.timer = nil).
     for _ in 0..release_count {
-        release(env, timer);
+        autorelease(env, timer);
     }
 }
 
@@ -449,6 +470,8 @@ fn run_run_loop_inner(
         if is_main_run_loop {
             let next_due = uikit::handle_events(env);
             limit_sleep_time(&mut sleep_until, next_due);
+            let next_due = audio_services::handle_system_sound_completions(env);
+            limit_sleep_time(&mut sleep_until, next_due);
 
             uikit::ui_view::layout_if_needed(env);
             let next_due = core_animation::recomposite_if_necessary(env, false);
@@ -595,6 +618,25 @@ pub(super) fn run_loop_for_thread_id(env: &mut Environment, thread_id: ThreadId)
     run_loop_for_thread(env, class, thread_id)
 }
 
+/// For `CFRunLoopAddSource`.
+pub fn add_source(env: &mut Environment, run_loop: id, source: id) {
+    let sources = &env.objc.borrow::<NSRunLoopHostObject>(run_loop).sources;
+    if !sources.contains(&source) {
+        retain(env, source);
+        let host_object = env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop);
+        host_object.sources.push(source);
+    }
+}
+
+/// For `CFRunLoopRemoveSource`.
+pub fn remove_source(env: &mut Environment, run_loop: id, source: id) {
+    let sources = &mut env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).sources;
+    if let Some(i) = sources.iter().position(|&s| s == source) {
+        sources.remove(i);
+        release(env, source);
+    }
+}
+
 /// Helper method for `mainRunLoop` and `currentRunLoop` NSThread class methods
 fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id: ThreadId) -> id {
     if env.threads[thread_id]
@@ -610,6 +652,7 @@ fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id: ThreadId) 
             selector_objects: VecDeque::new(),
             timers: Vec::new(),
             ports: Vec::new(),
+            sources: Vec::new(),
             stopped: false,
         });
         // TODO: is it OK to allocate static object for all threads,

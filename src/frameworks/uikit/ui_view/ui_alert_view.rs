@@ -23,9 +23,19 @@ pub struct UIAlertViewHostObject {
     message: id,
     /// Weak reference, like in UIKit.
     delegate: id,
+    /// Which of `DELEGATE_METHODS` the delegate had when it was set. UIKit
+    /// checks only then, so a delegate freed while it's being told about a
+    /// tap isn't messaged again unless it has the dismiss methods.
+    delegate_has: [bool; 3],
     /// `NSString*`s, in index order.
     button_titles: Vec<id>,
     cancel_button_index: NSInteger,
+    /// The delegate has been told it was dismissed (only once per showing).
+    dismissed: bool,
+    /// The tap that closed the host's alert is being delivered.
+    delivering_tap: bool,
+    /// Shown without buttons and not yet dismissed (retained meanwhile).
+    waiting: bool,
 }
 impl_HostObject_with_superclass!(UIAlertViewHostObject);
 
@@ -116,7 +126,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIAlertViewHostObject>(this).delegate
 }
 - (())setDelegate:(id)delegate {
-    env.objc.borrow_mut::<UIAlertViewHostObject>(this).delegate = delegate;
+    let mut delegate_has = [false; 3];
+    if delegate != nil {
+        for (has, name) in delegate_has.iter_mut().zip(DELEGATE_METHODS) {
+            let sel = env.objc.register_host_selector(name.to_string(), &mut env.mem);
+            *has = msg![env; delegate respondsToSelector:sel];
+        }
+    }
+    let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);
+    host.delegate = delegate;
+    host.delegate_has = delegate_has;
 }
 
 - (NSInteger)addButtonWithTitle:(id)title { // NSString*
@@ -147,6 +166,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())show {
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).dismissed = false;
     let host = env.objc.borrow::<UIAlertViewHostObject>(this);
     let (title, message) = (host.title, host.message);
     let (button_titles, cancel_index) = (host.button_titles.clone(), host.cancel_button_index);
@@ -161,6 +181,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     let message = to_string(env, message);
     let buttons: Vec<String> = button_titles.iter().map(|&b| to_string(env, b)).collect();
     log!("UIAlertView: title: {:?}, message: {:?}, buttons: {:?}", title, message, buttons);
+
+    // A "please wait" alert, closed by the game itself. The host's alert
+    // would block the work it waits for (and can't be closed on iOS), so
+    // it isn't shown. TODO: draw alerts in the game's window.
+    // It stays alive while shown, as on iOS.
+    if buttons.is_empty() {
+        log!("UIAlertView without buttons isn't shown, as it would block");
+        retain(env, this);
+        env.objc.borrow_mut::<UIAlertViewHostObject>(this).waiting = true;
+        return;
+    }
 
     let cancel_button = usize::try_from(cancel_index)
         .ok()
@@ -187,23 +218,58 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())_touchHLE_clickedButtonAtIndex:(id)number { // NSNumber*
     let index: NSInteger = msg![env; number integerValue];
-    let delegate = env.objc.borrow::<UIAlertViewHostObject>(this).delegate;
-    if delegate != nil {
-        for name in [
-            "alertView:clickedButtonAtIndex:",
-            "alertView:willDismissWithButtonIndex:",
-            "alertView:didDismissWithButtonIndex:",
-        ] {
-            let sel: SEL = env.objc.register_host_selector(name.to_string(), &mut env.mem);
-            let responds: bool = msg![env; delegate respondsToSelector:sel];
-            if responds {
-                () = crate::objc::msg_send(env, (delegate, sel, this, index));
-            }
-        }
-    }
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).delivering_tap = true;
+    tell_delegate(env, this, "alertView:clickedButtonAtIndex:", index);
+    // Unless the delegate dismissed it itself.
+    () = msg![env; this dismissWithClickedButtonIndex:index animated:true];
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).delivering_tap = false;
     release(env, this);
+}
+
+// The host's alert closes when a button is tapped, so this only tells the
+// delegate. TODO: an alert without buttons stays up until then on iOS.
+- (())dismissWithClickedButtonIndex:(NSInteger)index animated:(bool)_animated {
+    // Going off screen ends editing in it, as on iOS. Not for the tap that
+    // closed the host's alert: a text field the game added to it after
+    // `show` returned is still being typed into then.
+    if !env.objc.borrow::<UIAlertViewHostObject>(this).delivering_tap {
+        let _: bool = msg![env; this endEditing:true];
+    }
+    let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);
+    if std::mem::replace(&mut host.dismissed, true) {
+        return;
+    }
+    tell_delegate(env, this, "alertView:willDismissWithButtonIndex:", index);
+    tell_delegate(env, this, "alertView:didDismissWithButtonIndex:", index);
+    if std::mem::take(&mut env.objc.borrow_mut::<UIAlertViewHostObject>(this).waiting) {
+        release(env, this);
+    }
 }
 
 @end
 
 };
+
+const DELEGATE_METHODS: [&str; 3] = [
+    "alertView:clickedButtonAtIndex:",
+    "alertView:willDismissWithButtonIndex:",
+    "alertView:didDismissWithButtonIndex:",
+];
+
+/// Sends `selector` (one of `DELEGATE_METHODS`) to the delegate, if it had
+/// it when it was set.
+fn tell_delegate(env: &mut crate::Environment, this: id, selector: &str, index: NSInteger) {
+    let i = DELEGATE_METHODS
+        .iter()
+        .position(|&m| m == selector)
+        .unwrap();
+    let host = env.objc.borrow::<UIAlertViewHostObject>(this);
+    let delegate = host.delegate;
+    if delegate == nil || !host.delegate_has[i] {
+        return;
+    }
+    let sel: SEL = env
+        .objc
+        .register_host_selector(selector.to_string(), &mut env.mem);
+    () = crate::objc::msg_send(env, (delegate, sel, this, index));
+}

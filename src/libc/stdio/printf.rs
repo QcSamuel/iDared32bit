@@ -8,7 +8,7 @@
 use crate::abi::{DotDotDot, VaList};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::foundation::{ns_string, unichar};
-use crate::libc::clocale::{setlocale, LC_CTYPE};
+use crate::libc::clocale::{is_single_byte_locale, setlocale, LC_CTYPE};
 use crate::libc::errno::set_errno;
 use crate::libc::posix_io::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use crate::libc::stdio::{fwrite, getc, ungetc, EOF, FILE};
@@ -146,7 +146,13 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                 format_char_idx += 1;
                 Some("ll")
             }
-            b'j' | b'z' | b't' | b'L' => unimplemented!(),
+            // long double: the same as double on iPhone OS (ARM), so only
+            // floating-point conversions accept it, as plain doubles.
+            b'L' => {
+                format_char_idx += 1;
+                Some("L")
+            }
+            b'j' | b'z' | b't' => unimplemented!(),
             _ => None,
         };
 
@@ -185,7 +191,11 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
         // The alternative form makes no difference to %d and %i.
         // TODO: the other specifiers it changes.
         assert!(
-            !alternative_form || matches!(specifier, b'd' | b'i' | b'g'),
+            !alternative_form
+                || matches!(
+                    specifier,
+                    b'd' | b'i' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G'
+                ),
             "TODO: '#' with %{}",
             specifier as char,
         );
@@ -221,7 +231,7 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                     }
                     assert!(precision.is_none());
                     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-                    assert_eq!(env.mem.read(ctype_locale), b'C');
+                    assert!(is_single_byte_locale(env, ctype_locale));
                     let w_string: ConstPtr<wchar_t> = args.next(env);
                     assert!(pad_char == ' ' && pad_width == 0); // TODO
                     if !w_string.is_null() {
@@ -284,33 +294,29 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                     int.into()
                 };
 
+                // '+' does nothing for unsigned conversions.
+                let plus = prepend_sign && specifier != b'u' && int >= 0;
                 let int_with_precision = if precision.is_some_and(|value| value > 0) {
                     format!("{:01$}", int, precision.unwrap())
                 } else {
                     format!("{int}")
                 };
+                let int_with_precision = if plus {
+                    format!("+{int_with_precision}")
+                } else {
+                    int_with_precision
+                };
 
-                if pad_width > 0 {
-                    let pad_width = pad_width as usize;
-                    if pad_char == '0' && precision.is_none() {
-                        if prepend_sign {
-                            assert!(int != 0); // TODO
-                            assert!(pad_width > 0);
-                            if int > 0 {
-                                write!(&mut res, "+{:0>1$}", int, pad_width - 1).unwrap();
-                            } else {
-                                write!(&mut res, "-{:0>1$}", int.abs(), pad_width - 1).unwrap();
-                            }
-                        } else {
-                            write!(&mut res, "{int:0>pad_width$}").unwrap();
-                        }
+                let pad_width = pad_width as usize;
+                if pad_char == '0' && precision.is_none() {
+                    // Zeros go after the sign.
+                    if plus {
+                        write!(&mut res, "{int:+0pad_width$}").unwrap();
                     } else {
-                        assert!(!prepend_sign);
-                        write!(&mut res, "{int_with_precision:>pad_width$}").unwrap();
+                        write!(&mut res, "{int:0pad_width$}").unwrap();
                     }
                 } else {
-                    assert!(!prepend_sign);
-                    res.extend_from_slice(int_with_precision.as_bytes());
+                    write!(&mut res, "{int_with_precision:>pad_width$}").unwrap();
                 }
             }
             b'@' if NS_LOG => {
@@ -328,6 +334,9 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                     write!(&mut res, "(null)").unwrap();
                 }
             }
+            // C's printf doesn't know %@: like any unknown conversion, it
+            // prints the character and takes no argument.
+            b'@' => res.push(b'@'),
             b'x' => {
                 assert!(!prepend_sign);
                 // Note: on 32-bit system unsigned int and unsigned long
@@ -413,25 +422,33 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                 }
             }
             // Float specifiers
-            b'f' => {
+            b'f' | b'F' => {
                 assert!(!prepend_sign);
                 let float: f64 = args.next(env);
                 let pad_width = pad_width as usize;
                 let precision = precision.unwrap_or(6);
 
-                let formatted = f_format(float, pad_width, pad_char, precision);
+                let formatted = if alternative_form && precision == 0 {
+                    with_point(f_format(float, pad_width.saturating_sub(1), pad_char, 0))
+                } else {
+                    f_format(float, pad_width, pad_char, precision)
+                };
                 res.extend_from_slice(formatted.as_bytes());
             }
-            b'e' => {
+            b'e' | b'E' => {
                 assert!(!prepend_sign);
                 let float: f64 = args.next(env);
                 let pad_width = pad_width as usize;
                 let precision = precision.unwrap_or(6);
 
-                let formatted = e_format(float, pad_width, pad_char, precision);
+                let formatted = if alternative_form && precision == 0 {
+                    with_point(e_format(float, pad_width.saturating_sub(1), pad_char, 0))
+                } else {
+                    e_format(float, pad_width, pad_char, precision)
+                };
                 res.extend_from_slice(formatted.as_bytes());
             }
-            b'g' => {
+            b'g' | b'G' => {
                 assert!(!prepend_sign);
                 let float: f64 = args.next(env);
                 let pad_width = pad_width as usize;
@@ -488,7 +505,30 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                 } else {
                     let precision: usize = (P - 1).try_into().unwrap();
 
-                    let formatted = e_format(float, pad_width, pad_char, precision);
+                    let formatted = if alternative_form && precision == 0 {
+                        with_point(e_format(float, pad_width.saturating_sub(1), pad_char, 0))
+                    } else if alternative_form {
+                        e_format(float, pad_width, pad_char, precision)
+                    } else {
+                        // Trailing zeros go, as in the other form.
+                        let unpadded = e_format(float, 0, pad_char, precision);
+                        let (mantissa, exponent) = unpadded.split_at(unpadded.find('e').unwrap());
+                        let mantissa = if mantissa.contains('.') {
+                            mantissa.trim_end_matches('0').trim_end_matches('.')
+                        } else {
+                            mantissa
+                        };
+                        let trimmed = format!("{mantissa}{exponent}");
+                        if trimmed.len() >= pad_width {
+                            trimmed
+                        } else if pad_char == '0' {
+                            let (sign, rest) = trimmed.split_at(trimmed.starts_with('-') as usize);
+                            let width = pad_width - sign.len();
+                            format!("{sign}{rest:0>width$}")
+                        } else {
+                            format!("{trimmed:>pad_width$}")
+                        }
+                    };
                     res.extend_from_slice(formatted.as_bytes());
                 }
             }
@@ -499,6 +539,10 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
                 format_char_idx
             ),
         }
+        // %F, %E and %G write INF, NAN and the exponent's E in capitals.
+        if matches!(specifier, b'F' | b'E' | b'G') {
+            res[formatted_start..].make_ascii_uppercase();
+        }
         let formatted_len = res.len() - formatted_start;
         if formatted_len < right_pad_width {
             res.resize(formatted_start + right_pad_width, b' ');
@@ -508,6 +552,17 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
     log_dbg!("=> {:?}", std::str::from_utf8(&res));
 
     res
+}
+
+/// The alternative form's decimal point, for a number formatted with no
+/// digits after it (and one narrower, as the point is added).
+fn with_point(mut formatted: String) -> String {
+    let at = formatted.find('e').unwrap_or(formatted.len());
+    // Not after "inf" or "nan".
+    if formatted[..at].ends_with(|c: char| c.is_ascii_digit()) {
+        formatted.insert(at, '.');
+    }
+    formatted
 }
 
 fn f_format(float: f64, pad_width: usize, pad_char: char, precision: usize) -> String {
@@ -659,6 +714,20 @@ fn vsprintf(env: &mut Environment, dest: MutPtr<u8>, format: ConstPtr<u8>, arg: 
     res.len().try_into().unwrap()
 }
 
+fn __vsnprintf_chk(
+    env: &mut Environment,
+    dest: MutPtr<u8>,
+    n: GuestUSize,
+    _flags: i32,
+    dest_len: GuestUSize,
+    format: ConstPtr<u8>,
+    arg: VaList,
+) -> i32 {
+    // As with the real one, a size bigger than the buffer is a bug.
+    assert!(n <= dest_len, "__vsnprintf_chk: buffer overflow");
+    vsnprintf(env, dest, n, format, arg)
+}
+
 fn __sprintf_chk(
     env: &mut Environment,
     dest: MutPtr<u8>,
@@ -725,7 +794,7 @@ fn vswprintf(
 
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     let wcstr_format = env.mem.wcstr_at(format);
     log_dbg!(
@@ -760,6 +829,35 @@ fn vswprintf(
     }
     env.mem.write(ws + to_write, wchar_t::default());
     to_write as i32
+}
+
+fn wprintf(env: &mut Environment, format: ConstPtr<wchar_t>, args: DotDotDot) -> i32 {
+    // TODO: handle errno properly
+    set_errno(env, 0);
+
+    // TODO: support other locales
+    let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
+    assert!(is_single_byte_locale(env, ctype_locale));
+
+    let wcstr_format = env.mem.wcstr_at(format);
+    log_dbg!("wprintf({:?} ({:?}), ...)", format, wcstr_format);
+
+    let wcstr_format_bytes = wcstr_format.as_bytes();
+    let len: GuestUSize = wcstr_format_bytes.len() as GuestUSize;
+    let res = printf_inner::<false, _>(
+        env,
+        |_mem, idx| {
+            if idx == len {
+                b'\0'
+            } else {
+                wcstr_format_bytes[idx as usize]
+            }
+        },
+        args.start(),
+    );
+
+    let _ = std::io::stdout().write_all(&res);
+    res.len().try_into().unwrap()
 }
 
 fn printf(env: &mut Environment, format: ConstPtr<u8>, args: DotDotDot) -> i32 {
@@ -967,9 +1065,14 @@ where
                                 let c_short_ptr: ConstPtr<i16> = args.next(env);
                                 env.mem.write(c_short_ptr.cast_mut(), val as i16);
                             }
-                            None => {
+                            // long is 32-bit here.
+                            None | Some("l") => {
                                 let c_int_ptr: ConstPtr<i32> = args.next(env);
                                 env.mem.write(c_int_ptr.cast_mut(), val as i32);
+                            }
+                            Some("ll") => {
+                                let c_i64_ptr: ConstPtr<i64> = args.next(env);
+                                env.mem.write(c_i64_ptr.cast_mut(), val);
                             }
                             _ => unimplemented!("length_modifier {:?}", length_modifier),
                         }
@@ -1038,7 +1141,7 @@ where
                                 let c_short_ptr: ConstPtr<u16> = args.next(env);
                                 env.mem.write(c_short_ptr.cast_mut(), val as u16);
                             }
-                            None => {
+                            None | Some("l") => {
                                 let c_u32_ptr: ConstPtr<u32> = args.next(env);
                                 env.mem.write(c_u32_ptr.cast_mut(), val as u32);
                             }
@@ -1200,7 +1303,7 @@ fn swscanf(
 
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     let w_string = env.mem.wcstr_at(ws);
     let w_format = env.mem.wcstr_at(format);
@@ -1335,9 +1438,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(vsnprintf(_, _, _, _)),
     export_c_func!(vsprintf(_, _, _)),
     export_c_func!(__sprintf_chk(_, _, _, _, _)),
+    export_c_func!(__vsnprintf_chk(_, _, _, _, _, _)),
     export_c_func!(sprintf(_, _, _)),
     export_c_func!(swprintf(_, _, _, _)),
     export_c_func!(vswprintf(_, _, _, _)),
+    export_c_func!(wprintf(_, _)),
     export_c_func!(printf(_, _)),
     export_c_func!(fprintf(_, _, _)),
     export_c_func!(vfprintf(_, _, _)),

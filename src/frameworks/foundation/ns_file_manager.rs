@@ -6,9 +6,12 @@
 //! `NSFileManager` etc.
 
 use super::ns_enumerator::{fast_enumeration_helper, NSFastEnumerationState};
-use super::{ns_array, ns_string, NSUInteger};
+use super::{ns_array, ns_string, NSInteger, NSUInteger};
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
-use crate::frameworks::foundation::ns_error::{NSCocoaErrorDomain, NSFileReadNoSuchFileError};
+use crate::frameworks::foundation::ns_error::{
+    NSCocoaErrorDomain, NSFileNoSuchFileError, NSFileReadNoSuchFileError, NSFileReadUnknownError,
+    NSFileWriteFileExistsError, NSFileWriteUnknownError,
+};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::fs::{FsError, FsNodeType, GuestPath, GuestPathBuf};
 use crate::mem::{ConstPtr, MutPtr, Ptr};
@@ -224,6 +227,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+// The name to show for a path: its last component, as iPhone OS has no
+// hidden extensions or localized folder names.
+- (id)displayNameAtPath:(id)path { // NSString*
+    msg![env; path lastPathComponent]
+}
+
 - (bool)fileExistsAtPath:(id)path { // NSString*
     let res_exists = if path == nil {
         false
@@ -245,7 +254,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // TODO: mutualize with fileExistsAtPath:
         let path = ns_string::to_rust_string(env, path); // TODO: avoid copy
         let guest_path = GuestPath::new(&path);
-        (env.fs.exists(guest_path), !env.fs.is_file(guest_path))
+        (env.fs.exists(guest_path), env.fs.is_dir(guest_path))
     };
 
     if !is_dir.is_null() {
@@ -274,21 +283,15 @@ pub const CLASSES: ClassExports = objc_classes! {
                    error:(MutPtr<id>)out_error { // NSError**
     // TODO: call delegate
     let path = ns_string::to_rust_string(env, path); // TODO: avoid copy
-    match env.fs.remove(GuestPath::new(&path)) {
+    match remove_recursively(env, GuestPath::new(&path)) {
         Ok(()) => true,
         Err(err) => {
-            if !out_error.is_null() {
-                match err {
-                    FsError::DoesNotExist => {
-                        let domain = get_static_str(env, NSCocoaErrorDomain);
-                        let error = msg_class![env; NSError alloc];
-                        let error = msg![env; error initWithDomain:domain code:NSFileReadNoSuchFileError userInfo:nil];
-                        autorelease(env, error);
-                        env.mem.write(out_error, error);
-                    }
-                    _ => unimplemented!()
-                }
-            }
+            log!("removeItemAtPath:{:?} failed: {:?}", path, err);
+            let code = match err {
+                FsError::DoesNotExist => NSFileReadNoSuchFileError,
+                _ => NSFileWriteUnknownError,
+            };
+            set_file_error(env, out_error, code);
             false
         }
     }
@@ -338,12 +341,23 @@ pub const CLASSES: ClassExports = objc_classes! {
             true
         }
         Err(err) => {
-            assert!(error.is_null()); // TODO
             log!(
                 "Warning: createDirectoryAtPath {} failed with {:?}, returning false",
                 path_str,
                 err,
             );
+            if !error.is_null() {
+                let code = match err {
+                    FsError::NonexistentParentDir => NSFileNoSuchFileError,
+                    FsError::AlreadyExist => NSFileWriteFileExistsError,
+                    _ => NSFileWriteUnknownError,
+                };
+                let domain = get_static_str(env, NSCocoaErrorDomain);
+                let new_error: id = msg_class![env; NSError errorWithDomain:domain
+                                                                      code:code
+                                                                  userInfo:nil];
+                env.mem.write(error, new_error);
+            }
             false
         }
     }
@@ -392,12 +406,26 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
                           error:(MutPtr<id>)error { // NSError**
     let contents: id = msg![env; this directoryContentsAtPath:path];
     if contents == nil && !error.is_null() {
-        todo!(); // TODO: create an NSError if requested
+        // A file that isn't a folder is an unknown error, as on iOS.
+        let path_str = ns_string::to_rust_string(env, path);
+        let code = if env.fs.exists(GuestPath::new(&path_str)) {
+            NSFileReadUnknownError
+        } else {
+            NSFileReadNoSuchFileError
+        };
+        let domain = get_static_str(env, NSCocoaErrorDomain);
+        let new_error: id = msg_class![env; NSError errorWithDomain:domain
+                                                              code:code
+                                                          userInfo:nil];
+        env.mem.write(error, new_error);
     }
     contents
 }
 
 - (bool)isReadableFileAtPath:(id)path { // NSString*
+    if path == nil {
+        return false;
+    }
     let (_, readable, _, _) = {
         let path = ns_string::to_rust_string(env, path); // TODO: avoid copy
         env.fs.access(GuestPath::new(&path))
@@ -463,12 +491,18 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     let data = match env.fs.read(GuestPath::new(src.as_ref())) {
         Ok(d) => d,
         Err(_) => {
-            assert!(error.is_null()); // TODO
+            // TODO: copy folders, as iOS does
+            let code = if env.fs.exists(GuestPath::new(src.as_ref())) {
+                NSFileReadUnknownError
+            } else {
+                NSFileReadNoSuchFileError
+            };
+            set_file_error(env, error, code);
             return false;
         }
     };
     if env.fs.write(GuestPath::new(dst.as_ref()), &data).is_err() {
-        assert!(error.is_null()); // TODO
+        set_file_error(env, error, NSFileWriteUnknownError);
         return false;
     }
     true
@@ -494,10 +528,22 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     file_attributes_common(env, guest_path)
 }
 
+- (id)destinationOfSymbolicLinkAtPath:(id)path // NSString *
+                                 error:(MutPtr<id>)error { // NSError **
+    let path = ns_string::to_rust_string(env, path);
+    // Our file system has no symbolic links, so this is never one.
+    let code = if env.fs.exists(GuestPath::new(&path)) {
+        NSFileReadUnknownError
+    } else {
+        NSFileReadNoSuchFileError
+    };
+    log!("destinationOfSymbolicLinkAtPath:{path:?}: not a symbolic link");
+    set_file_error(env, error, code);
+    nil
+}
+
 - (id)attributesOfItemAtPath:(id)path // NSString *
                        error:(MutPtr<id>)error { // NSError **
-    assert!(error.is_null()); // TODO
-
     // TODO: other attributes
     log_once!("Warning: NSFileManager attributesOfItemAtPath:error: returns only NSFileType, NSFileModificationDate and NSFileSize attributes!");
 
@@ -506,7 +552,31 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     log_dbg!("[(NSFileManager *){:?} attributesOfItemAtPath:{} error:{:?}]", this, path, error);
     let guest_path = GuestPath::new(&path);
 
-    file_attributes_common(env, guest_path)
+    let attributes = file_attributes_common(env, guest_path);
+    if attributes == nil {
+        set_file_error(env, error, NSFileReadNoSuchFileError);
+    }
+    attributes
+}
+
+// Our files have no permissions, owners or data protection to set, so
+// those are only logged. TODO: modification dates.
+- (bool)setAttributes:(id)attributes // NSDictionary*
+         ofItemAtPath:(id)path // NSString*
+                error:(MutPtr<id>)error { // NSError**
+    let path = ns_string::to_rust_string(env, path);
+    if !env.fs.exists(GuestPath::new(&path)) {
+        set_file_error(env, error, NSFileNoSuchFileError);
+        return false;
+    }
+    let keys: id = msg![env; attributes allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    for i in 0..count {
+        let key: id = msg![env; keys objectAtIndex:i];
+        let key = ns_string::to_rust_string(env, key);
+        log!("setAttributes: ignoring {key:?} for {path:?}");
+    }
+    true
 }
 
 // Deprecated in iPhone OS 2.0.
@@ -635,6 +705,33 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
 
 /// Helper function for `fileAttributesAtPath:traverseLink:` and
 /// `attributesOfItemAtPath:error:`
+/// Gives the caller an NSError in the Cocoa domain, if it asked for one.
+/// Removes a file, or a folder and everything in it, as iOS does.
+fn remove_recursively(env: &mut Environment, path: &GuestPath) -> Result<(), FsError> {
+    let names: Option<Vec<String>> = env
+        .fs
+        .enumerate(path)
+        .ok()
+        .map(|names| names.map(String::from).collect());
+    if let Some(names) = names {
+        for name in names {
+            remove_recursively(env, &path.join(&name))?;
+        }
+    }
+    env.fs.remove(path)
+}
+
+pub fn set_file_error(env: &mut Environment, error: MutPtr<id>, code: NSInteger) {
+    if error.is_null() {
+        return;
+    }
+    let domain = get_static_str(env, NSCocoaErrorDomain);
+    let new_error: id = msg_class![env; NSError errorWithDomain:domain
+                                                          code:code
+                                                      userInfo:nil];
+    env.mem.write(error, new_error);
+}
+
 fn file_attributes_common(env: &mut Environment, guest_path: &GuestPath) -> id {
     if !env.fs.exists(guest_path) {
         log!(

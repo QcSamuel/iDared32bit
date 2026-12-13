@@ -12,7 +12,9 @@
 
 mod gk_leaderboard;
 mod gk_local_player;
+mod gk_peer_picker_controller;
 mod gk_score;
+mod gk_session;
 
 pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/GameKit.framework/GameKit",
@@ -20,8 +22,10 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     class_exports: &[
         gk_leaderboard::CLASSES,
         gk_local_player::CLASSES,
+        gk_peer_picker_controller::CLASSES,
         gk_score::CLASSES,
+        gk_session::CLASSES,
     ],
-    constant_exports: &[gk_local_player::CONSTANTS],
+    constant_exports: &[gk_local_player::CONSTANTS, gk_session::CONSTANTS],
     function_exports: &[],
 };

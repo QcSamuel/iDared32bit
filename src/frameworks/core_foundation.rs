@@ -39,12 +39,14 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
     aliases: &[],
     class_exports: &[
+        cf_run_loop::CLASSES,
         cf_run_loop_timer::CLASSES, // Special internal classes.
         cf_uuid::CLASSES,
     ],
     constant_exports: &[
         CONSTANTS,
         cf_allocator::CONSTANTS,
+        cf_array::CONSTANTS,
         cf_bundle::CONSTANTS,
         cf_dictionary::CONSTANTS,
         cf_locale::CONSTANTS,
@@ -52,6 +54,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         cf_preferences::CONSTANTS,
         cf_run_loop::CONSTANTS,
         cf_url::CONSTANTS,
+        time::CONSTANTS,
     ],
     function_exports: &[
         FUNCTIONS,
@@ -89,6 +92,11 @@ use crate::frameworks::foundation::ns_string::to_rust_string;
 use crate::mem::SafeRead;
 use crate::objc::id;
 use crate::{export_c_func, impl_GuestRet_for_large_struct, msg};
+
+#[derive(Default)]
+pub struct State {
+    cf_array: cf_array::State,
+}
 
 pub const kCFNotFound: CFIndex = -1;
 

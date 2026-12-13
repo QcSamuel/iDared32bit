@@ -20,27 +20,38 @@ use std::collections::{HashMap, HashSet};
 
 use crate::fs::{FsNodeType, GuestPath};
 
-// Should be ISO 639-1 (or ISO 639-2) compliant
+// Should be ISO 639-1 (or ISO 639-2) compliant: iOS takes both codes, and
+// the 639-2 bibliographic ones (e.g. "ger") too, for the same language.
 // Legacy projects use language names while newer ones use language code lprojs
 // TODO: complete this list or use some crate for mapping
 pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
-    ("da", &["Danish.lproj", "da.lproj"]),
-    ("nl", &["Dutch.lproj", "nl.lproj"]),
-    ("en", &["English.lproj", "en.lproj"]),
-    ("fi", &["Finnish.lproj", "fi.lproj"]),
-    ("fr", &["French.lproj", "fr.lproj"]),
-    ("de", &["German.lproj", "de.lproj"]),
-    ("it", &["Italian.lproj", "it.lproj"]),
-    ("ja", &["Japanese.lproj", "ja.lproj"]),
-    ("no", &["Norwegian.lproj", "no.lproj"]),
-    ("es", &["Spanish.lproj", "es.lproj"]),
-    ("sv", &["Swedish.lproj", "sv.lproj"]),
+    ("da", &["Danish.lproj", "da.lproj", "dan.lproj"]),
+    ("nl", &["Dutch.lproj", "nl.lproj", "nld.lproj", "dut.lproj"]),
+    ("en", &["English.lproj", "en.lproj", "eng.lproj"]),
+    ("fi", &["Finnish.lproj", "fi.lproj", "fin.lproj"]),
+    (
+        "fr",
+        &["French.lproj", "fr.lproj", "fra.lproj", "fre.lproj"],
+    ),
+    (
+        "de",
+        &["German.lproj", "de.lproj", "deu.lproj", "ger.lproj"],
+    ),
+    ("it", &["Italian.lproj", "it.lproj", "ita.lproj"]),
+    ("ja", &["Japanese.lproj", "ja.lproj", "jpn.lproj"]),
+    ("no", &["Norwegian.lproj", "no.lproj", "nor.lproj"]),
+    ("es", &["Spanish.lproj", "es.lproj", "spa.lproj"]),
+    ("sv", &["Swedish.lproj", "sv.lproj", "swe.lproj"]),
 ];
 
 #[derive(Default)]
 pub struct State {
     main_bundle: Option<id>,
-    localization_tables: HashMap<id, id>, // NSString* to NSDictionary*
+    /// Bundles made by `bundleWithPath:`, by standardized path. As on iOS,
+    /// they live for good, and the same path gives the same bundle.
+    bundles: HashMap<String, id>,
+    /// (`NSBundle*`, `NSString*` table name) to `NSDictionary*`.
+    localization_tables: HashMap<(id, id), id>,
 }
 
 pub struct NSBundleHostObject {
@@ -86,6 +97,49 @@ pub const CLASSES: ClassExports = objc_classes! {
         if identifier == nil { "nil".into() } else { ns_string::to_rust_string(env, identifier) }
     );
     nil
+}
+
++ (id)bundleWithPath:(id)path { // NSString*
+    if path == nil {
+        return nil;
+    }
+    let path_str = ns_string::to_rust_string(env, path).to_string();
+    if !env.fs.is_dir(GuestPath::new(&path_str)) {
+        log!("Warning: [NSBundle bundleWithPath:{:?}]: no such folder, returning nil", path_str);
+        return nil;
+    }
+    let main_bundle: id = msg![env; this mainBundle];
+    let main_path: id = msg![env; main_bundle bundlePath];
+    let main_path: id = msg![env; main_path stringByStandardizingPath];
+    let standardized: id = msg![env; path stringByStandardizingPath];
+    if msg![env; standardized isEqualToString:main_path] {
+        return main_bundle;
+    }
+    let path_key = ns_string::to_rust_string(env, standardized).to_string();
+    if let Some(&bundle) = env.framework_state.foundation.ns_bundle.bundles.get(&path_key) {
+        return bundle;
+    }
+    // TODO: executablePath and executableURL are the main bundle's.
+    let bundle_path: id = msg![env; standardized copy];
+    let host_object = NSBundleHostObject {
+        bundle: None,
+        bundle_path,
+        bundle_identifier: nil,
+        bundle_url: None,
+        info_dictionary: None,
+    };
+    let bundle = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
+    // Its identifier, if it has an Info.plist saying so.
+    let info: id = msg![env; bundle infoDictionary];
+    let key = ns_string::get_static_str(env, "CFBundleIdentifier");
+    let identifier: id = msg![env; info objectForKey:key];
+    if identifier != nil {
+        retain(env, identifier);
+        env.objc.borrow_mut::<NSBundleHostObject>(bundle).bundle_identifier = identifier;
+    }
+    // Owned by the cache.
+    env.framework_state.foundation.ns_bundle.bundles.insert(path_key, bundle);
+    bundle
 }
 
 + (id)pathForResource:(id)name // NSString*
@@ -175,13 +229,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)resourcePath {
     // This seems to be the same as the bundle path. The iPhone OS bundle
-    // structure is a lot flatter than the macOS one.
-    msg![env; this bundlePath]
+    // structure is a lot flatter than the macOS one, but bundles laid out
+    // like macOS ones (Contents/Resources) work too.
+    let bundle_path: id = msg![env; this bundlePath];
+    let resources = format!("{}/Contents/Resources", to_rust_string(env, bundle_path));
+    if env.fs.is_dir(GuestPath::new(&resources)) {
+        let resources = from_rust_string(env, resources);
+        return autorelease(env, resources);
+    }
+    bundle_path
 }
 - (id)resourceURL {
-    // This seems to be the same as the bundle path. The iPhone OS bundle
-    // structure is a lot flatter than the macOS one.
-    msg![env; this bundleURL]
+    let bundle_path: id = msg![env; this bundlePath];
+    let resource_path: id = msg![env; this resourcePath];
+    if resource_path == bundle_path {
+        return msg![env; this bundleURL];
+    }
+    msg_class![env; NSURL fileURLWithPath:resource_path]
 }
 
 - (id)executablePath {
@@ -292,7 +356,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         log!("TODO: language codes {:?} aren't mapped to a language name, falling back to English", unknown_codes);
     }
 
-    for lproj in ["English.lproj", "en.lproj"] {
+    for lproj in ["English.lproj", "en.lproj", "eng.lproj"] {
         let lproj: id = ns_string::get_static_str(env, lproj);
         let path = path_for_resource_helper(env, this, name, lproj, directory, extension);
         if path != nil {
@@ -343,9 +407,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         table_name
     };
-    // TODO: support arbitrary bundles, not only main one
-    assert_eq!(this, env.framework_state.foundation.ns_bundle.main_bundle.unwrap());
-    let dict = if let Some(&table_dict) = env.framework_state.foundation.ns_bundle.localization_tables.get(&name) {
+    let dict = if let Some(&table_dict) = env.framework_state.foundation.ns_bundle.localization_tables.get(&(this, name)) {
         table_dict
     } else {
         let extension = ns_string::get_static_str(env, "strings");
@@ -353,7 +415,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         if dict_url == nil {
             log!("Warning: Unable to locate localization table named '{}', caching as nil", to_rust_string(env, name));
             retain(env, name);
-            env.framework_state.foundation.ns_bundle.localization_tables.insert(name, nil);
+            env.framework_state.foundation.ns_bundle.localization_tables.insert((this, name), nil);
             nil
         } else {
             let dict = {
@@ -368,7 +430,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             };
             retain(env, name);
             retain(env, dict);
-            env.framework_state.foundation.ns_bundle.localization_tables.insert(name, dict);
+            env.framework_state.foundation.ns_bundle.localization_tables.insert((this, name), dict);
             dict
         }
     };
@@ -542,7 +604,7 @@ fn preferred_lproj(env: &mut Environment, resource_path: &str) -> Option<&'stati
             candidates.extend(lprojs);
         }
     }
-    candidates.extend(["English.lproj", "en.lproj"]);
+    candidates.extend(["English.lproj", "en.lproj", "eng.lproj"]);
     candidates.into_iter().find(|lproj| {
         env.fs
             .is_dir(GuestPath::new(&format!("{resource_path}/{lproj}")))

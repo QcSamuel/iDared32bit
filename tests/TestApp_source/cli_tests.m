@@ -16,6 +16,7 @@
 #include <CoreFoundation/CFURL.h>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fenv.h>
@@ -27,6 +28,7 @@
 #include <mach/thread_info.h>
 #include <malloc/malloc.h>
 #include <math.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
@@ -38,6 +40,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -164,6 +167,20 @@ int test_vsnprintf() {
     return -3;
   }
   free(str);
+  // Test %Lf (long double is double on ARM)
+  str = str_format("%.2Lf", (long double)1.5);
+  if (strcmp(str, "1.50") != 0) {
+    free(str);
+    return -30;
+  }
+  free(str);
+  // Test %@, which C's printf prints as is
+  str = str_format("a %@ b %d", 1);
+  if (strcmp(str, "a @ b 1") != 0) {
+    free(str);
+    return -60;
+  }
+  free(str);
   // Test %x
   str = str_format("%x", 2042);
   if (strcmp(str, "7fa") != 0) {
@@ -251,6 +268,20 @@ int test_vsnprintf() {
                   "-10.1|-00010.1|-10.1235|-10.1235") != 0) {
     free(str);
     return -13;
+  }
+  free(str);
+  // %g's exponent form drops trailing zeros too
+  str = str_format("%g|%9g", 0.0000000001, 0.0000000001);
+  if (strcmp(str, "1e-10|    1e-10") != 0) {
+    free(str);
+    return -61;
+  }
+  free(str);
+  // Upper-case %G, %E and %F
+  str = str_format("%G|%G|%E|%F", 10.12345, 0.0000000001, 1.5, 2.5);
+  if (strcmp(str, "10.1235|1E-10|1.500000E+00|2.500000") != 0) {
+    free(str);
+    return -62;
   }
   free(str);
   str = str_format("%f|%8f|%08f|%.f|%8.f|%.3f|%8.3f|%08.3f|%*f|%0*f", -10.12345,
@@ -419,6 +450,12 @@ int test_vsnprintf() {
   if (strcmp(str, "-0031501") != 0) {
     free(str);
     return -34;
+  }
+  free(str);
+  str = str_format("%+d|%+d|%+5d|%+u|%05d", 7, 0, -7, 7, -42);
+  if (strcmp(str, "+7|+0|   -7|7|-0042") != 0) {
+    free(str);
+    return -73;
   }
   free(str);
   // Test h length modifier (%hd, %hu, %hx, %ho)
@@ -659,6 +696,13 @@ int test_vsnprintf() {
   if (strcmp(str, "[Hel       ]") != 0) {
     free(str);
     return -71;
+  }
+  free(str);
+  // The alternative form keeps the point with no digits after it
+  str = str_format("%#.0f|%#.0e|%#6.0f|%#.f", 3.0, 300.0, 3.0, 2.0);
+  if (strcmp(str, "3.|3.e+02|    3.|2.") != 0) {
+    free(str);
+    return -72;
   }
   free(str);
 
@@ -917,6 +961,28 @@ int test_NSURLConnection_offline() {
 #endif
 }
 
+int test_NSScanner_scanDouble() {
+  NSScanner *scanner = [NSScanner
+      scannerWithString:[NSString stringWithUTF8String:"  -1.5e2x .25 7. e3"]];
+  double d = 0;
+  float f = 0;
+  if (![scanner scanDouble:&d] || d != -150.0 || [scanner scanLocation] != 8)
+    return -1;
+  // "x" isn't a number, and the scanner doesn't move.
+  if ([scanner scanDouble:&d] || [scanner scanLocation] != 8)
+    return -2;
+  scanner = [NSScanner
+      scannerWithString:[NSString stringWithUTF8String:" .25 7. e3"]];
+  if (![scanner scanFloat:&f] || f != 0.25f)
+    return -3;
+  if (![scanner scanDouble:&d] || d != 7.0 || [scanner scanLocation] != 7)
+    return -4;
+  // An exponent needs digits before it.
+  if ([scanner scanDouble:&d])
+    return -5;
+  return 0;
+}
+
 int test_NSNumber_objCType() {
   // The type a number is stored as, not always the type it was made with.
   struct {
@@ -936,6 +1002,563 @@ int test_NSNumber_objCType() {
       return -1 - i;
   }
   return 0;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+@interface MoveTestView : UIView {
+@public
+  int moves, adds, removes;
+}
+@end
+@implementation MoveTestView
+- (void)didMoveToSuperview {
+  moves++;
+}
+- (void)didAddSubview:(UIView *)subview {
+  adds++;
+}
+- (void)willRemoveSubview:(UIView *)subview {
+  removes++;
+}
+@end
+#endif
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+// A game keeps a scheduled timer without retaining it, then invalidates it
+// twice. The run loop lets go of it later, so the second call is safe.
+int test_NSTimer_invalidate_twice() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSObject *target = [[NSObject new] autorelease];
+  // Made in an earlier pool, so only the run loop holds it.
+  NSAutoreleasePool *inner = [NSAutoreleasePool new];
+  NSTimer *timer =
+      [NSTimer scheduledTimerWithTimeInterval:60
+                                       target:target
+                                     selector:@selector(description)
+                                     userInfo:nil
+                                      repeats:YES];
+  [inner drain];
+  [timer invalidate];
+  [timer invalidate];
+  int res = [timer isValid] ? -1 : 0;
+  [pool drain];
+  return res;
+}
+#endif
+
+int test_NSURLRequest_HTTPShouldHandleCookies() {
+  NSURL *url =
+      [NSURL URLWithString:[NSString stringWithUTF8String:"http://a.b/"]];
+  NSMutableURLRequest *req = [[NSURLRequest requestWithURL:url] mutableCopy];
+  if (![req HTTPShouldHandleCookies]) {
+    return -1;
+  }
+  [req setHTTPShouldHandleCookies:NO];
+  BOOL copied = [[[req mutableCopy] autorelease] HTTPShouldHandleCookies];
+  BOOL kept = [req HTTPShouldHandleCookies];
+  [req release];
+  return (kept || copied) ? -2 : 0;
+}
+
+int test_NSDate_timeIntervalSinceDate() {
+  NSDate *a = [NSDate dateWithTimeIntervalSinceReferenceDate:100.5];
+  NSDate *b = [NSDate dateWithTimeIntervalSinceReferenceDate:40];
+  if ([a timeIntervalSinceDate:b] != 60.5)
+    return -1;
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // nil counts as the reference date, as on iPhone OS (not macOS now).
+  if ([a timeIntervalSinceDate:nil] != 100.5)
+    return -2;
+#endif
+  return 0;
+}
+
+int test_NSDate_before_1970() {
+  NSDate *date = [NSDate dateWithTimeIntervalSince1970:-86400.5];
+  return [date timeIntervalSince1970] == -86400.5 ? 0 : -1;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+@interface PickerTestSource : NSObject
+@end
+@implementation PickerTestSource
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)picker {
+  return 2;
+}
+- (NSInteger)pickerView:(UIPickerView *)picker
+    numberOfRowsInComponent:(NSInteger)component {
+  return component == 0 ? 5 : 3;
+}
+@end
+
+int test_UIPickerView_rows() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  PickerTestSource *source = [[PickerTestSource new] autorelease];
+  UIPickerView *picker =
+      [[[UIPickerView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)] autorelease];
+  int res = 0;
+  // iPhone OS's size when none is given.
+  if ([picker frame].size.width != 320 || [picker frame].size.height != 216)
+    res = -1;
+  [picker setDataSource:source];
+  if (!res && ([picker numberOfComponents] != 2 ||
+               [picker numberOfRowsInComponent:0] != 5 ||
+               [picker numberOfRowsInComponent:1] != 3 ||
+               [picker selectedRowInComponent:0] != 0))
+    res = -2;
+  [picker selectRow:3 inComponent:0 animated:NO];
+  [picker selectRow:2 inComponent:1 animated:YES];
+  if (!res && ([picker selectedRowInComponent:0] != 3 ||
+               [picker selectedRowInComponent:1] != 2))
+    res = -3;
+  [picker reloadAllComponents];
+  if (!res && [picker selectedRowInComponent:0] != 3)
+    res = -4;
+  [pool release];
+  return res;
+}
+
+int test_UIDatePicker() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UIDatePicker *picker =
+      [[[UIDatePicker alloc] initWithFrame:CGRectMake(0, 0, 0, 0)] autorelease];
+  int res = 0;
+  // Date and time is the default mode.
+  if ([picker datePickerMode] != 2 || [picker frame].size.height != 216)
+    res = -1;
+  [picker setTimeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]];
+  [picker setDatePickerMode:1];
+  NSDate *min = [NSDate dateWithTimeIntervalSince1970:1000000000];
+  NSDate *max = [NSDate dateWithTimeIntervalSince1970:2000000000];
+  [picker setMinimumDate:min];
+  [picker setMaximumDate:max];
+  [picker setDate:[NSDate dateWithTimeIntervalSince1970:1246712709]];
+  if (!res && ([[picker date] timeIntervalSince1970] != 1246712709 ||
+               [[picker minimumDate] timeIntervalSince1970] != 1000000000 ||
+               [[picker maximumDate] timeIntervalSince1970] != 2000000000))
+    res = -2;
+  // Past a 32-bit time_t.
+  [picker setMaximumDate:[NSDate dateWithTimeIntervalSince1970:5000000000]];
+  [picker setDate:[NSDate dateWithTimeIntervalSince1970:4102444800]];
+  if (!res && [[picker date] timeIntervalSince1970] != 4102444800)
+    res = -6;
+  // Only divisors of 60 are taken.
+  [picker setMinuteInterval:7];
+  if (!res && [picker minuteInterval] != 1)
+    res = -3;
+  [picker setMinuteInterval:15];
+  if (!res && [picker minuteInterval] != 15)
+    res = -4;
+  [picker setDatePickerMode:3];
+  [picker setCountDownDuration:5400];
+  if (!res && [picker countDownDuration] != 5400)
+    res = -5;
+  [pool release];
+  return res;
+}
+
+// Views are told when they move, once per move, and so is the superview.
+int test_UIView_move_notifications() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  MoveTestView *a = [[MoveTestView new] autorelease];
+  MoveTestView *b = [[MoveTestView new] autorelease];
+  MoveTestView *child = [[MoveTestView new] autorelease];
+  [a addSubview:child];
+  [b addSubview:child];
+  [child removeFromSuperview];
+  int res = 0;
+  if (child->moves != 3)
+    res = -1;
+  else if (a->adds != 1 || a->removes != 1)
+    res = -2;
+  else if (b->adds != 1 || b->removes != 1)
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+@interface LayoutLayer : CALayer {
+@public
+  int layouts;
+}
+@end
+@implementation LayoutLayer
+- (void)layoutSublayers {
+  layouts++;
+}
+@end
+
+// A new size, or setNeedsLayout, lays the layer out once when asked.
+int test_CALayer_layoutSublayers() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  LayoutLayer *layer = [[LayoutLayer new] autorelease];
+  [layer setBounds:CGRectMake(0, 0, 10, 10)];
+  [layer layoutIfNeeded];
+  [layer layoutIfNeeded];
+  int res = 0;
+  if (layer->layouts != 1)
+    res = -1;
+  [layer setBounds:CGRectMake(5, 5, 10, 10)];
+  [layer layoutIfNeeded];
+  if (res == 0 && layer->layouts != 1)
+    res = -2;
+  [layer setNeedsLayout];
+  [layer layoutIfNeeded];
+  if (res == 0 && layer->layouts != 2)
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+@interface DrawingLayer : CALayer
+@end
+@implementation DrawingLayer
+- (void)drawInContext:(CGContextRef)ctx {
+  CGContextSetRGBFillColor(ctx, 0, 0, 1, 1);
+  CGContextFillRect(ctx, CGRectMake(0, 0, 2, 2));
+}
+@end
+
+// A layer subclass's drawInContext: draws it, without a delegate.
+int test_CALayer_drawInContext() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CALayer *layer = [[DrawingLayer new] autorelease];
+  [layer setBounds:CGRectMake(0, 0, 2, 2)];
+  [layer setNeedsDisplay];
+  [layer displayIfNeeded];
+  uint8_t pixels[2 * 2 * 4] = {0};
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 2, 2, 8, 2 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  [layer renderInContext:c];
+  int res = 0;
+  for (int i = 0; i < 4; i++) {
+    if (pixels[i * 4 + 2] != 255 || pixels[i * 4 + 3] != 255)
+      res = -1 - i;
+  }
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  [pool drain];
+  return res;
+}
+
+@interface CountingLayer : CALayer {
+@public
+  int draws;
+  CGRect clip;
+}
+@end
+@implementation CountingLayer
+- (void)drawInContext:(CGContextRef)ctx {
+  draws++;
+  clip = CGContextGetClipBoundingBox(ctx);
+}
+@end
+
+// Marking part of a layer redraws it once, then only that part.
+// A text field's left view sits at its left edge, shown by its mode.
+int test_UITextField_leftView() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UITextField *field = [[[UITextField alloc]
+      initWithFrame:CGRectMake(0, 0, 100, 30)] autorelease];
+  UIView *left =
+      [[[UIView alloc] initWithFrame:CGRectMake(50, 50, 20, 10)] autorelease];
+  [field setLeftView:left];
+  [field layoutIfNeeded];
+  int res = 0;
+  if ([left superview] != field || ![left isHidden])
+    res = -1;                // UITextFieldViewModeNever is the default
+  [field setLeftViewMode:3]; // UITextFieldViewModeAlways
+  [field layoutIfNeeded];
+  if (res == 0 && ([left isHidden] ||
+                   !CGRectEqualToRect([left frame], CGRectMake(0, 10, 20, 10))))
+    res = -2;
+  [pool drain];
+  return res;
+}
+
+// iOS 4's way to make a display link.
+int test_UIScreen_displayLink() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSObject *target = [[NSObject new] autorelease];
+  id link =
+      [[UIScreen mainScreen] displayLinkWithTarget:target
+                                          selector:@selector(description)];
+  Class cls =
+      NSClassFromString([NSString stringWithUTF8String:"CADisplayLink"]);
+  int res = (link != nil && [link isKindOfClass:cls]) ? 0 : -1;
+  [link invalidate];
+  [pool drain];
+  return res;
+}
+
+// No other device is ever found, so nothing can be sent.
+int test_GKSession() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSString *me = [NSString stringWithUTF8String:"Me"];
+  Class cls = NSClassFromString([NSString stringWithUTF8String:"GKSession"]);
+  GKSession *session = [[[cls alloc] initWithSessionID:nil
+                                           displayName:me
+                                           sessionMode:2] autorelease];
+  int res = 0;
+  if ([session peerID] == nil || [session isAvailable])
+    res = -1;
+  else if (![[session displayNameForPeer:[session peerID]] isEqual:me])
+    res = -2;
+  else if ([[session peersWithConnectionState:2] count] != 0)
+    res = -3;
+  NSError *error = nil;
+  NSData *data = [NSData dataWithBytes:"x" length:1];
+  if (res == 0 && ([session sendDataToAllPeers:data
+                                  withDataMode:0
+                                         error:&error] ||
+                   [error code] != 30508))
+    res = -4;
+  [pool drain];
+  return res;
+}
+
+// A layer's border is 0 wide and opaque black until set.
+int test_CALayer_border() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CALayer *layer = [[CALayer new] autorelease];
+  const CGFloat *c = CGColorGetComponents([layer borderColor]);
+  int res = 0;
+  if ([layer borderWidth] != 0 || c[0] != 0 || c[1] != 0 || c[2] != 0 ||
+      c[3] != 1)
+    res = -1;
+  CGColorRef red = CGColorCreateGenericRGB(1, 0, 0, 0.5);
+  [layer setBorderColor:red];
+  [layer setBorderWidth:2];
+  CGColorRelease(red);
+  c = CGColorGetComponents([layer borderColor]);
+  if (res == 0 &&
+      ([layer borderWidth] != 2 || c[0] != 1 || c[1] != 0 || c[3] != 0.5))
+    res = -2;
+  [pool drain];
+  return res;
+}
+
+// With no animations, the presentation layer is a copy of the layer.
+int test_CALayer_presentationLayer() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CALayer *layer = [[CAGradientLayer new] autorelease];
+  CALayer *sublayer = [[CALayer new] autorelease];
+  [layer addSublayer:sublayer];
+  [layer setPosition:CGPointMake(10, 20)];
+  [layer setOpacity:0.5];
+  CALayer *copy = [layer presentationLayer];
+  int res = 0;
+  if (copy == layer || ![copy isKindOfClass:[CAGradientLayer class]])
+    res = -1;
+  else if ([copy position].x != 10 || [copy position].y != 20 ||
+           [copy opacity] != 0.5)
+    res = -2;
+  else if ([[copy sublayers] count] != 0 ||
+           [[sublayer presentationLayer] superlayer] != nil)
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+// A view's content scale factor is its layer's contents scale.
+int test_CALayer_contentsScale() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UIView *view = [[UIView new] autorelease];
+  int res = 0;
+  if ([view contentScaleFactor] != 1 || [[view layer] contentsScale] != 1)
+    res = -1;
+  [view setContentScaleFactor:2];
+  if (res == 0 && [[view layer] contentsScale] != 2)
+    res = -2;
+  [[view layer] setContentsScale:3];
+  if (res == 0 && [view contentScaleFactor] != 3)
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+int test_CALayer_sublayerTransform() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CALayer *layer = [[CALayer new] autorelease];
+  CALayer *sublayer = [[CALayer new] autorelease];
+  [layer setBounds:CGRectMake(0, 0, 100, 100)];
+  [sublayer setFrame:CGRectMake(0, 0, 10, 10)];
+  [layer addSublayer:sublayer];
+  int res = CATransform3DIsIdentity([layer sublayerTransform]) ? 0 : -1;
+  CATransform3D t = CATransform3DMakeScale(2, 2, 1);
+  t.m34 = -1.0 / 500;
+  [layer setSublayerTransform:t];
+  if (res == 0 && [layer sublayerTransform].m34 != t.m34)
+    res = -2;
+  // About the anchor point, the centre.
+  CGPoint p = [layer convertPoint:CGPointMake(0, 0) fromLayer:sublayer];
+  if (res == 0 && (p.x != -50 || p.y != -50))
+    res = -3;
+  p = [sublayer convertPoint:CGPointMake(50, 50) fromLayer:layer];
+  if (res == 0 && (p.x != 50 || p.y != 50))
+    res = -4;
+  [pool drain];
+  return res;
+}
+
+@interface DynamicLayer : CALayer
+@property(retain) NSString *label;
+@property(copy) NSString *copied;
+@end
+@implementation DynamicLayer
+@dynamic label, copied;
+@end
+
+int test_CALayer_dynamic_properties() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  DynamicLayer *layer = [[DynamicLayer new] autorelease];
+  int res = [layer copied] == nil ? 0 : -1;
+  if (res == 0 && ![layer respondsToSelector:@selector(setLabel:)])
+    res = -2;
+  NSString *a = [NSString stringWithUTF8String:"a"];
+  NSString *key = [NSString stringWithUTF8String:"position"];
+  NSMutableString *s = [NSMutableString stringWithCapacity:2];
+  [s appendString:a];
+  [layer setLabel:s];
+  [layer setCopied:s];
+  [s appendString:a];
+  if (res == 0 && [layer label] != s)
+    res = -3;
+  if (res == 0 && ![[layer copied] isEqualToString:a])
+    res = -4;
+  NSMutableDictionary *actions = [[NSMutableDictionary new] autorelease];
+  [actions setObject:[NSNull null] forKey:key];
+  [layer setActions:actions];
+  [actions removeAllObjects];
+  if (res == 0 && [[layer actions] objectForKey:key] != [NSNull null])
+    res = -5;
+  [pool drain];
+  return res;
+}
+
+int test_CALayer_setNeedsDisplayInRect() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CountingLayer *layer = [[CountingLayer new] autorelease];
+  [layer setBounds:CGRectMake(0, 0, 4, 4)];
+  [layer setNeedsDisplayInRect:CGRectMake(1, 1, 2, 2)];
+  [layer displayIfNeeded];
+  [layer displayIfNeeded];
+  int res = layer->draws == 1 ? 0 : -1;
+  // The first drawing is whole, as there was nothing to keep.
+  if (!CGRectEqualToRect(layer->clip, CGRectMake(0, 0, 4, 4))) {
+    res = -2;
+  }
+  [layer setNeedsDisplayInRect:CGRectMake(1, 1, 1, 1)];
+  [layer setNeedsDisplayInRect:CGRectMake(2, 2, 1, 1)];
+  [layer displayIfNeeded];
+  if (!CGRectEqualToRect(layer->clip, CGRectMake(1, 1, 2, 2))) {
+    res = -3;
+  }
+  [pool drain];
+  return res;
+}
+
+// A layer's background is drawn, then its sublayers where they are.
+int test_CALayer_renderInContext() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  CALayer *root = [[CALayer new] autorelease];
+  CALayer *sub = [[CALayer new] autorelease];
+  [root setBounds:CGRectMake(0, 0, 4, 4)];
+  [sub setBounds:CGRectMake(0, 0, 2, 4)];
+  [sub setPosition:CGPointMake(3, 2)];
+  CGColorRef red = CGColorCreateGenericRGB(1, 0, 0, 1);
+  CGColorRef green = CGColorCreateGenericRGB(0, 1, 0, 1);
+  [root setBackgroundColor:red];
+  [sub setBackgroundColor:green];
+  [root addSublayer:sub];
+  uint8_t pixels[4 * 4 * 4] = {0};
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 4, 4, 8, 4 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  [root renderInContext:c];
+  int res = 0;
+  for (int y = 0; y < 4 && res == 0; y++) {
+    for (int x = 0; x < 4; x++) {
+      uint8_t *p = &pixels[(y * 4 + x) * 4];
+      bool want_green = x >= 2;
+      if (p[0] != (want_green ? 0 : 255) || p[1] != (want_green ? 255 : 0)) {
+        res = -1 - y * 4 - x;
+        break;
+      }
+    }
+  }
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  CGColorRelease(red);
+  CGColorRelease(green);
+  [pool drain];
+  return res;
+}
+
+// Layers' key paths reach into their position, bounds and transform.
+int test_CALayer_setValue_forKeyPath() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+#define S(x) [NSString stringWithUTF8String:x]
+  CALayer *layer = [[CALayer new] autorelease];
+  [layer setValue:[NSNumber numberWithFloat:5] forKeyPath:S("position.x")];
+  [layer setValue:[NSNumber numberWithFloat:7]
+       forKeyPath:S("bounds.size.width")];
+  [layer setValue:[NSNumber numberWithFloat:2] forKeyPath:S("transform.scale")];
+  [layer setValue:[NSNumber numberWithFloat:3]
+       forKeyPath:S("transform.translation.y")];
+#undef S
+  CGAffineTransform t = [layer affineTransform];
+  int res = 0;
+  if ([layer position].x != 5 || [layer position].y != 0)
+    res = -1;
+  else if ([layer bounds].size.width != 7)
+    res = -2;
+  else if (t.a != 2 || t.d != 2 || t.b != 0 || t.tx != 0 || t.ty != 3)
+    res = -3;
+  [pool drain];
+  return res;
+}
+#endif
+
+// Classes we have are found, others give nil, as on iOS.
+int test_NSClassFromString() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  int res = 0;
+  if (NSClassFromString([NSString stringWithUTF8String:"NSArray"]) !=
+      [NSArray class])
+    res = -1;
+  else if (NSClassFromString([NSString stringWithUTF8String:"NoSuchClass"]))
+    res = -2;
+  // Also classes nothing has used yet.
+  else if (objc_getClass("NSXMLParser") == nil)
+    res = -3;
+  else if (objc_getClass("NoSuchClass") != nil)
+    res = -4;
+  else if (objc_lookUpClass("NSXMLParser") != objc_getClass("NSXMLParser") ||
+           objc_lookUpClass("NoSuchClass") != nil)
+    res = -5;
+  [pool drain];
+  return res;
+}
+
+// Each key but the last is looked up, and the last one set.
+int test_setValue_forKeyPath() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+#define S(x) [NSString stringWithUTF8String:x]
+  NSMutableDictionary *inner = [NSMutableDictionary dictionary];
+  NSMutableDictionary *outer = [NSMutableDictionary dictionary];
+  [outer setObject:inner forKey:S("a")];
+  [outer setValue:S("x") forKeyPath:S("a.b")];
+  [outer setValue:S("y") forKeyPath:S("c")];
+  int res = 0;
+  if (![[inner objectForKey:S("b")] isEqual:S("x")])
+    res = -1;
+  else if (![[outer objectForKey:S("c")] isEqual:S("y")])
+    res = -2;
+#undef S
+  [pool drain];
+  return res;
 }
 
 int test_valueForKey() {
@@ -1597,6 +2220,24 @@ int test_sscanf() {
   matched = sscanf("abc123", "%3s%d", str, &a);
   if (!(matched == 2 && strcmp(str, "abc") == 0 && a == 123))
     return -100;
+  // %ld and %lu are 32-bit; %lld and %qd are 64-bit
+  long l;
+  unsigned long ul;
+  long long ll, q;
+  matched = sscanf("-7 8 -5000000000 6000000000", "%ld %lu %lld %qd", &l, &ul,
+                   &ll, &q);
+  if (!(matched == 4 && l == -7 && ul == 8 && ll == -5000000000LL &&
+        q == 6000000000LL))
+    return -101;
+  // %i with a lone 0 or sign at the end of the input
+  a = 5;
+  matched = sscanf("a\tb\t0", "%[^\t]\t%[^\t]\t%i", str, str1, &a);
+  if (!(matched == 3 && strcmp(str, "a") == 0 && strcmp(str1, "b") == 0 &&
+        a == 0))
+    return -102;
+  matched = sscanf("-", "%i", &a);
+  if (matched != 0)
+    return -103;
   return 0;
 }
 
@@ -1970,6 +2611,149 @@ int test_getpeername() {
   return 0;
 }
 
+int test_gethostbyname() {
+  // localhost comes from /etc/hosts, so works offline.
+  struct hostent *h = gethostbyname("localhost");
+  if (h == NULL || h->h_addrtype != AF_INET || h->h_length != 4 ||
+      strcmp(h->h_name, "localhost") != 0 ||
+      *(in_addr_t *)h->h_addr_list[0] != htonl(INADDR_LOOPBACK)) {
+    return -1;
+  }
+  h_errno = 0;
+  if (gethostbyname("example.invalid") != NULL || h_errno != HOST_NOT_FOUND) {
+    return -2;
+  }
+  return 0;
+}
+
+int test_dlsym_main_only() {
+  // Only the main executable: this function is there, malloc isn't.
+  if (dlsym(RTLD_MAIN_ONLY, "test_dlsym_main_only") !=
+      (void *)test_dlsym_main_only) {
+    return -1;
+  }
+  if (dlsym(RTLD_MAIN_ONLY, "malloc") != NULL || dlerror() == NULL) {
+    return -2;
+  }
+  return 0;
+}
+
+int test_connect_udp() {
+  // Learning one's own address: offline, a broadcast is unreachable.
+  // sin_len is left unset, which iOS ignores.
+  int s;
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_len = 0xab;
+  addr.sin_family = AF_INET;
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // A Mac running this is online.
+  s = socket(AF_INET, SOCK_DGRAM, 0);
+  addr.sin_port = htons(80);
+  addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+  int res = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+  int err = errno;
+  close(s);
+  if (res != -1 || err != ENETUNREACH) {
+    return -1;
+  }
+#endif
+  // A receiver on this machine, then a socket connected to it.
+  int r = socket(AF_INET, SOCK_DGRAM, 0);
+  addr.sin_port = 0;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(addr);
+  if (bind(r, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      getsockname(r, (struct sockaddr *)&addr, &len) != 0) {
+    close(r);
+    return -2;
+  }
+  s = socket(AF_INET, SOCK_DGRAM, 0);
+  int ret = 0;
+  struct sockaddr_in peer;
+  len = sizeof(peer);
+  char buf[4] = {0};
+  if (send(s, "x", 1, 0) != -1 || errno != EDESTADDRREQ) {
+    ret = -3;
+  } else if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    ret = -4;
+  } else if (getpeername(s, (struct sockaddr *)&peer, &len) != 0 ||
+             peer.sin_port != addr.sin_port) {
+    ret = -5;
+  } else if (send(s, "hi", 2, 0) != 2) {
+    ret = -6;
+  } else {
+    // Give the datagram time to arrive (the socket may be non-blocking).
+    int n = -1;
+    for (int i = 0; i < 100 && n < 0; i++) {
+      n = recv(r, buf, sizeof(buf), MSG_DONTWAIT);
+      if (n < 0) {
+        usleep(10000);
+      }
+    }
+    if (n != 2 || memcmp(buf, "hi", 2) != 0) {
+      ret = -7;
+    }
+  }
+  close(s);
+  close(r);
+  return ret;
+}
+
+static void *udp_wait_sender(void *arg) {
+  usleep(20000);
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in me;
+  memset(&me, 0, sizeof(me));
+  me.sin_family = AF_INET;
+  me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  bind(s, (struct sockaddr *)&me, sizeof(me));
+  sendto(s, "hi", 2, 0, arg, sizeof(struct sockaddr_in));
+  close(s);
+  return NULL;
+}
+
+int test_recvfrom_blocking() {
+  int r = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(addr);
+  if (bind(r, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      getsockname(r, (struct sockaddr *)&addr, &len) != 0) {
+    close(r);
+    return -1;
+  }
+  // Nothing arrives: the wait ends at the timeout.
+  struct timeval tv = {0, 50000};
+  int ret = 0;
+  char buf[4] = {0};
+  time_t start = time(NULL);
+  if (setsockopt(r, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+    ret = -2;
+  } else if (recv(r, buf, sizeof(buf), 0) != -1 || errno != EAGAIN ||
+             time(NULL) - start > 2) {
+    ret = -3;
+  }
+  // Another thread's datagram ends the wait.
+  pthread_t thread;
+  tv.tv_usec = 0;
+  if (ret == 0 &&
+      (setsockopt(r, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+       pthread_create(&thread, NULL, udp_wait_sender, &addr) != 0)) {
+    ret = -4;
+  } else if (ret == 0) {
+    int n = recv(r, buf, sizeof(buf), 0);
+    pthread_join(thread, NULL);
+    if (n != 2 || memcmp(buf, "hi", 2) != 0) {
+      ret = -5;
+    }
+  }
+  close(r);
+  return ret;
+}
+
 int test_strtoll() {
   const char *p = "8589934592 -8589934592 99999999999999999999 7x";
   long long res[] = {8589934592LL, -8589934592LL, 9223372036854775807LL, 7};
@@ -2160,6 +2944,57 @@ int test_mtsem() {
   sem_post(mt_semaphore);
   pthread_join(*my_thread, NULL);
   pthread_join(*my_thread2, NULL);
+  return 0;
+}
+
+sem_t *cancel_sem;
+int cancel_sem_returned;
+
+void *cancel_sem_thread(void *arg) {
+  sem_wait(cancel_sem);
+  cancel_sem_returned = 1;
+  return NULL;
+}
+
+int test_sem_wait_cancel() {
+  cancel_sem = sem_open("cancel_sem_test", O_CREAT, 0644, 0);
+  if (cancel_sem == SEM_FAILED)
+    return -1;
+  pthread_t thread;
+  pthread_create(&thread, NULL, cancel_sem_thread, NULL);
+  usleep(1000); // Let it block in sem_wait.
+  pthread_cancel(thread);
+  void *result = NULL;
+  pthread_join(thread, &result);
+  sem_close(cancel_sem);
+  sem_unlink("cancel_sem_test");
+  // PTHREAD_CANCELED is (void *)1 on Darwin.
+  if (cancel_sem_returned || result != (void *)1)
+    return -2;
+  return 0;
+}
+
+static int cleanup_ran = 0;
+static void cleanup_handler(void *arg) { cleanup_ran = *(int *)arg; }
+static void *cleanup_thread(void *arg) {
+  static int value = 42;
+  pthread_cleanup_push(cleanup_handler, &value);
+  pthread_exit((void *)7);
+  pthread_cleanup_pop(0);
+  return NULL;
+}
+
+// pthread_exit runs the cleanup handlers (Darwin's macro writes them into
+// the pthread_t), and joining no thread gives ESRCH.
+int test_pthread_cleanup_push() {
+  pthread_t thread;
+  pthread_create(&thread, NULL, cleanup_thread, NULL);
+  void *result = NULL;
+  pthread_join(thread, &result);
+  if (cleanup_ran != 42 || result != (void *)7)
+    return -1;
+  if (pthread_join(NULL, NULL) != ESRCH)
+    return -2;
   return 0;
 }
 
@@ -2780,6 +3615,10 @@ int test_pthread_mutex_normal() {
   if (pthread_join(p, NULL) != 0)
     return -7;
 
+  // Unlocking it again, while unlocked, succeeds too.
+  if (pthread_mutex_unlock(&normal_mutex) != 0)
+    return -10;
+
   if (pthread_mutex_destroy(&normal_mutex) != 0)
     return -8;
 
@@ -3024,6 +3863,22 @@ void *nsthread_status_pthread(void *arg) {
   *(int *)arg = [thread isExecuting] && ![thread isFinished] ? 0 : -1;
   [pool release];
   return NULL;
+}
+
+extern const double kCFAbsoluteTimeIntervalSince1970;
+int test_kCFAbsoluteTimeIntervalSince1970() {
+  return kCFAbsoluteTimeIntervalSince1970 == 978307200.0 ? 0 : -1;
+}
+
+int test_NSThread_isMainThread() {
+  if (![[NSThread mainThread] isMainThread])
+    return -1;
+  if (![[NSThread currentThread] isMainThread])
+    return -2;
+  NSThread *t = [[NSThread alloc] initWithTarget:nil selector:NULL object:nil];
+  int res = [t isMainThread] ? -3 : 0;
+  [t release];
+  return res;
 }
 
 int test_NSThread_isExecuting_isFinished() {
@@ -3862,8 +4717,32 @@ int test_ungetc() {
   if (read != 3) {
     return -4;
   }
-  if (strcmp(buf, "baa") != 0) {
+  // The pushed back byte replaces the 'a', it isn't read twice.
+  if (strcmp(buf, "bbc") != 0) {
     return -5;
+  }
+  return 0;
+}
+
+int test_fread_after_fclose() {
+  FILE *file = fopen("test_ungetc", "r");
+  if (file == NULL) {
+    return -1;
+  }
+  fclose(file);
+  // Undefined, but on iPhone OS the FILE stays allocated and reads fail.
+  char buf[4];
+  if (fread(buf, 1, 3, file) != 0) {
+    return -2;
+  }
+  FILE *file2 = fopen("test_ungetc", "r");
+  if (file2 == NULL) {
+    return -3;
+  }
+  size_t read = fread(buf, 1, 3, file2);
+  fclose(file2);
+  if (read != 3 || buf[0] != 'a') {
+    return -4;
   }
   return 0;
 }
@@ -4541,6 +5420,336 @@ int test_CFStringFind() {
   return 0;
 }
 
+int test_CFStringCreateWithCharacters() {
+  const UniChar chars[] = {'H', 'i', 0xE9};
+  CFStringRef a = CFStringCreateWithCharacters(NULL, chars, 3);
+  CFStringRef b =
+      CFStringCreateWithCString(NULL, "Hi\xC3\xA9", kCFStringEncodingUTF8);
+  if (CFStringGetLength(a) != 3 || CFStringCompare(a, b, 0) != 0) {
+    return -1;
+  }
+  CFStringRef empty = CFStringCreateWithCharacters(NULL, NULL, 0);
+  if (CFStringGetLength(empty) != 0) {
+    return -2;
+  }
+  CFRelease(a);
+  CFRelease(b);
+  CFRelease(empty);
+  return 0;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+static int render_callback_frames;
+
+static OSStatus half_amplitude(void *ref_con, uint32_t *flags,
+                               const AudioTimeStamp *time_stamp, uint32_t bus,
+                               uint32_t frames, AudioBufferList *data) {
+  int16_t *samples = data->mBuffers[0].mData;
+  for (uint32_t i = 0; i < frames; i++)
+    samples[i] = 16384;
+  render_callback_frames += frames;
+  return 0;
+}
+
+static AudioUnit new_unit(uint32_t type, uint32_t sub_type) {
+  AudioComponentDescription desc = {type, sub_type, 'appl', 0, 0};
+  AudioComponentInstance unit = NULL;
+  AudioComponent component = AudioComponentFindNext(NULL, &desc);
+  if (component)
+    AudioComponentInstanceNew(component, &unit);
+  return unit;
+}
+
+// A 3D mixer fed by a converter, as some games build by hand.
+int test_AudioUnit_mixer() {
+  AudioUnit mixer = new_unit('aumx', '3dem');
+  AudioUnit converter = new_unit('aufc', 'conv');
+  if (!mixer || !converter)
+    return -1;
+  uint32_t buses = 2;
+  // Property 11: element count; 8: stream format; 23: render callback;
+  // 1: connection. Scopes: 1 input, 2 output.
+  AudioUnitSetProperty(mixer, 11, 1, 0, &buses, sizeof(buses));
+  AudioStreamBasicDescription mono = {22050,
+                                      kAudioFormatLinearPCM,
+                                      kAudioFormatFlagIsSignedInteger |
+                                          kAudioFormatFlagIsPacked,
+                                      2,
+                                      1,
+                                      2,
+                                      1,
+                                      16,
+                                      0};
+  AudioUnitSetProperty(converter, 8, 1, 0, &mono, sizeof(mono));
+  AudioStreamBasicDescription bus_format;
+  uint32_t size = sizeof(bus_format);
+  AudioUnitGetProperty(mixer, 8, 1, 1, &bus_format, &size);
+  AudioUnitSetProperty(converter, 8, 2, 0, &bus_format, sizeof(bus_format));
+  AURenderCallbackStruct callback = {half_amplitude, NULL};
+  AudioUnitSetProperty(converter, 23, 1, 0, &callback, sizeof(callback));
+  // Element 0, with the bus in the struct.
+  AudioUnitConnection connection = {converter, 0, 1};
+  AudioUnitSetProperty(mixer, 1, 1, 0, &connection, sizeof(connection));
+  // 3: gain, in decibels; about half.
+  AudioUnitSetParameter(mixer, 3, 1, 1, -6.0206f, 0);
+
+  int16_t out[64 * 2];
+  AudioBufferList list = {1, {{2, sizeof(out), out}}};
+  render_callback_frames = 0;
+  AudioUnitRender(mixer, NULL, NULL, 0, 64, &list);
+  int res = 0;
+  // 44.1 kHz from 22.05 kHz: half as many frames asked for.
+  if (render_callback_frames != 32)
+    res = -2;
+  for (int i = 0; i < 64 * 2 && !res; i++) {
+    if (out[i] < 8180 || out[i] > 8200)
+      res = -3;
+  }
+  AudioUnitConnection none = {NULL, 0, 1};
+  AudioUnitSetProperty(mixer, 1, 1, 0, &none, sizeof(none));
+  AudioUnitRender(mixer, NULL, NULL, 0, 64, &list);
+  if (!res && (out[0] != 0 || out[127] != 0))
+    res = -4;
+  AudioComponentInstanceDispose(converter);
+  AudioComponentInstanceDispose(mixer);
+  return res;
+}
+#endif
+
+int test_OSAtomic_bits_and_spin_lock() {
+  // Bit 0 is the top bit of the first byte.
+  uint8_t bytes[2] = {0, 0};
+  if (OSAtomicTestAndSetBarrier(9, bytes) || bytes[1] != 0x40)
+    return -1;
+  if (!OSAtomicTestAndClearBarrier(9, bytes) || bytes[1] != 0)
+    return -2;
+  volatile uint32_t value = 1;
+  if (OSAtomicOr32Barrier(6, &value) != 7 || OSAtomicAnd32(3, &value) != 3)
+    return -3;
+  OSSpinLock lock = OS_SPINLOCK_INIT;
+  if (!OSSpinLockTry(&lock) || OSSpinLockTry(&lock))
+    return -4;
+  OSSpinLockUnlock(&lock);
+  OSSpinLockLock(&lock);
+  if (OSSpinLockTry(&lock))
+    return -5;
+  OSSpinLockUnlock(&lock);
+  return 0;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+int test_CFHostStartInfoResolution() {
+  CFStringRef name =
+      CFStringCreateWithCString(NULL, "example.com", kCFStringEncodingUTF8);
+  CFHostRef host = CFHostCreateWithName(NULL, name);
+  CFRelease(name);
+  CFStreamError error = {0, 0};
+  // 0 is kCFHostAddresses. Offline, this fails with EAI_NONAME (8).
+  Boolean ok = CFHostStartInfoResolution(host, 0, &error);
+  CFRelease(host);
+  if (ok) {
+    return -1;
+  }
+  if (error.domain != kCFStreamErrorDomainNetDB || error.domain != 12) {
+    return -2;
+  }
+  return error.error == 8 ? 0 : -3;
+}
+#endif
+
+int test_CFStringGetBytes_wide() {
+  // "Hi" and e acute, as UTF-8.
+  CFStringRef str =
+      CFStringCreateWithCString(NULL, "Hi\xC3\xA9", kCFStringEncodingUTF8);
+  unsigned int buf32[4] = {9, 9, 9, 9};
+  CFIndex used = 0;
+  CFIndex res =
+      CFStringGetBytes(str, CFRangeMake(0, 3), kCFStringEncodingUTF32LE, 0,
+                       false, (UInt8 *)buf32, sizeof(buf32), &used);
+  if (res != 3 || used != 12 || buf32[0] != 'H' || buf32[1] != 'i' ||
+      buf32[2] != 0xE9 || buf32[3] != 9) {
+    CFRelease(str);
+    return -1;
+  }
+  unsigned short buf16[3] = {0};
+  res = CFStringGetBytes(str, CFRangeMake(1, 2), kCFStringEncodingUTF16BE, 0,
+                         false, (UInt8 *)buf16, sizeof(buf16), &used);
+  CFRelease(str);
+  if (res != 2 || used != 4 || buf16[0] != 0x6900 || buf16[1] != 0xE900)
+    return -2;
+  return 0;
+}
+
+// Not in the iPhone SDK's headers, but iPhone OS has it.
+@interface NSDate (CalendarFormat)
+- (NSString *)descriptionWithCalendarFormat:(NSString *)format
+                                   timeZone:(NSTimeZone *)zone
+                                     locale:(id)locale;
+@end
+
+int test_NSDate_descriptionWithCalendarFormat() {
+  // 2009-07-04 13:05:09.250 UTC, a Saturday.
+  NSDate *date = [NSDate dateWithTimeIntervalSince1970:1246712709.25];
+  NSTimeZone *zone = [NSTimeZone timeZoneForSecondsFromGMT:-3 * 3600 - 1800];
+  NSString *format =
+      [NSString stringWithUTF8String:"%a %A %b %B %d %e %j %m %y %Y %w|"
+                                     "%H:%M:%S.%F %I %p %z|%x %X|%c|%%"];
+  NSString *res = [date descriptionWithCalendarFormat:format
+                                             timeZone:zone
+                                               locale:nil];
+#ifdef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // TODO: macOS's %x, %X and %c differ from ours. Check iPhone OS's.
+  const char *expected = "Sat Saturday Jul July 04 4 185 07 09 2009 6|"
+                         "09:35:09.250 09 AM -0330|Sat Jul 04 2009 09:35:09 "
+                         "GMT-0330|Sat Jul 04 09:35:09 GMT-0330 2009|%";
+#else
+  const char *expected = "Sat Saturday Jul July 04 4 185 07 09 2009 6|"
+                         "09:35:09.250 09 AM -0330|07/04/09 09:35:09|"
+                         "09:35:09 07/04/09|%";
+#endif
+  if (![res isEqualToString:[NSString stringWithUTF8String:expected]]) {
+    printf("%s\n", [res UTF8String]);
+    return -1;
+  }
+  return 0;
+}
+
+int test_CFGetTypeID() {
+  CFStringRef string =
+      CFStringCreateWithCString(NULL, "a", kCFStringEncodingASCII);
+  CFMutableStringRef mutable_string = CFStringCreateMutable(NULL, 0);
+  int one = 1;
+  CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &one);
+  CFArrayRef array = CFArrayCreateMutable(NULL, 0, NULL);
+  CFDictionaryRef dictionary =
+      CFDictionaryCreate(NULL, NULL, NULL, 0, NULL, NULL);
+  int res = 0;
+  if (CFGetTypeID(string) != CFStringGetTypeID() ||
+      CFGetTypeID(mutable_string) != CFStringGetTypeID())
+    res = -1;
+  else if (CFGetTypeID(number) != CFNumberGetTypeID())
+    res = -2;
+  else if (CFGetTypeID(array) != CFArrayGetTypeID())
+    res = -3;
+  else if (CFGetTypeID(dictionary) != CFDictionaryGetTypeID() ||
+           CFDictionaryGetTypeID() == CFStringGetTypeID())
+    res = -4;
+  CFRelease(string);
+  CFRelease(mutable_string);
+  CFRelease(number);
+  CFRelease(array);
+  CFRelease(dictionary);
+  return res;
+}
+
+int test_CFAbsoluteTimeGetGregorianDate() {
+  // Before 2001 (and 1970), and past a 32-bit time_t.
+  struct {
+    CFAbsoluteTime at;
+    SInt32 year;
+    SInt8 month, day, hour, minute;
+    double second;
+  } cases[] = {
+      {-992490140, 1969, 7, 20, 20, 17, 40},
+      {1551675967.5, 2050, 3, 4, 5, 6, 7.5},
+  };
+  for (int i = 0; i < 2; i++) {
+    CFGregorianDate date = CFAbsoluteTimeGetGregorianDate(cases[i].at, NULL);
+    if (date.year != cases[i].year || date.month != cases[i].month ||
+        date.day != cases[i].day || date.hour != cases[i].hour ||
+        date.minute != cases[i].minute || date.second != cases[i].second)
+      return -1 - i;
+  }
+  // A Sunday and a Friday, as 1 is Monday.
+  if (CFAbsoluteTimeGetDayOfWeek(cases[0].at, NULL) != 7 ||
+      CFAbsoluteTimeGetDayOfWeek(cases[1].at, NULL) != 5)
+    return -3;
+  return 0;
+}
+
+int test_mktime_range() {
+  struct tm date = {0};
+  date.tm_year = 2037 - 1900;
+  date.tm_mon = 6;
+  date.tm_mday = 1;
+  if (mktime(&date) == -1)
+    return -1;
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // A 32-bit time_t ends in 2038, as on iPhone OS (not 64-bit macOS).
+  date.tm_year = 2050 - 1900;
+  errno = 0;
+  if (mktime(&date) != -1 || errno != EOVERFLOW)
+    return -2;
+#endif
+  return 0;
+}
+
+int test_mktime_normalizes() {
+  struct tm date = {0};
+  date.tm_year = 2026 - 1900;
+  date.tm_mday = 32; // January 32nd is February 1st, a Sunday.
+  date.tm_hour = 12;
+  time_t t = mktime(&date);
+  if (t == -1)
+    return -1;
+  if (date.tm_mon != 1 || date.tm_mday != 1 || date.tm_wday != 0 ||
+      date.tm_yday != 31)
+    return -2;
+  if (date.tm_gmtoff != localtime(&t)->tm_gmtoff)
+    return -3;
+  return 0;
+}
+
+int test_sbrk() {
+  char *start = sbrk(0);
+  if (start == (char *)-1)
+    return -1;
+  char *p = sbrk(100);
+  if (p != start || sbrk(0) != start + 100)
+    return -2;
+  p[99] = 1;
+  // Darwin's break never shrinks.
+  if (sbrk(-50) != start + 100)
+    return -3;
+  errno = 0;
+  if (sbrk(64 * 1024 * 1024) != (void *)-1 || errno != ENOMEM)
+    return -4;
+  if (sbrk(0) != start + 100)
+    return -5;
+  return 0;
+}
+
+int test_chmod_rmdir() {
+  char dir[256], file[256];
+  snprintf(dir, sizeof(dir), "%s/Documents/rmd",
+           [NSHomeDirectory() UTF8String]);
+  snprintf(file, sizeof(file), "%s/f", dir);
+  rmdir(dir);
+  if (mkdir(dir, 0755) != 0)
+    return -1;
+  if (chmod(dir, 0700) != 0)
+    return -2;
+  FILE *f = fopen(file, "w");
+  if (!f)
+    return -3;
+  fclose(f);
+  errno = 0;
+  if (rmdir(dir) != -1 || errno != ENOTEMPTY)
+    return -4;
+  errno = 0;
+  if (rmdir(file) != -1 || errno != ENOTDIR)
+    return -5;
+  if (unlink(file) != 0 || rmdir(dir) != 0)
+    return -6;
+  errno = 0;
+  if (rmdir(dir) != -1 || errno != ENOENT)
+    return -7;
+  errno = 0;
+  if (chmod(dir, 0700) != -1 || errno != ENOENT)
+    return -8;
+  return 0;
+}
+
 int test_strcspn() {
   size_t res = strcspn("abcdef", "abcd");
   if (res != 0) {
@@ -5121,6 +6330,16 @@ int test_class_cluster_subclasses() {
   [set release];
 
   [pool drain];
+  return res;
+}
+
+int test_NSDictionary_objectsAndKeys_empty() {
+  NSDictionary *dict = [NSDictionary dictionaryWithObjectsAndKeys:nil];
+  if (!dict || [dict count] != 0)
+    return -1;
+  dict = [[NSDictionary alloc] initWithObjectsAndKeys:nil];
+  int res = (dict && [dict count] == 0) ? 0 : -2;
+  [dict release];
   return res;
 }
 
@@ -6191,6 +7410,15 @@ int test_inet_ntop() {
   return 0;
 }
 
+int test_inet_ntoa() {
+  struct in_addr addr;
+  addr.s_addr = inet_addr("192.168.10.255");
+  if (strcmp(inet_ntoa(addr), "192.168.10.255") != 0) {
+    return -1;
+  }
+  return 0;
+}
+
 int test_inet_pton() {
   const char *ip_str = "127.0.0.1";
   struct in_addr addr;
@@ -6676,16 +7904,62 @@ bool test_case_CFURLHasDirectoryPath(const char *str) {
   return res;
 }
 
+int test_CFURLCreateAbsoluteURLWithBytes() {
+  const char *base_str = "/a/b/";
+  CFURLRef base = CFURLCreateFromFileSystemRepresentation(
+      NULL, (const UInt8 *)base_str, strlen(base_str), true);
+  const char *rel = "c/../d.png";
+  CFURLRef url = CFURLCreateAbsoluteURLWithBytes(
+      NULL, (const UInt8 *)rel, strlen(rel), kCFStringEncodingUTF8, base, true);
+  CFRelease(base);
+  if (!url)
+    return -1;
+  NSString *path = [(NSURL *)url path];
+  int res = [path isEqualToString:[NSString stringWithUTF8String:"/a/b/d.png"]]
+                ? 0
+                : -2;
+  CFRelease(url);
+  if (res)
+    return res;
+
+  const char *full = "http://example.com/x/y";
+  url = CFURLCreateAbsoluteURLWithBytes(NULL, (const UInt8 *)full, strlen(full),
+                                        kCFStringEncodingASCII, NULL, true);
+  if (!url)
+    return -3;
+  NSString *str = [(NSURL *)url absoluteString];
+  res = [str isEqualToString:[NSString stringWithUTF8String:full]] ? 0 : -4;
+  CFRelease(url);
+  return res;
+}
+
+int test_CFBundle_info_keys() {
+#ifdef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // The main bundle there is the test program, not TestApp.
+  return 0;
+#endif
+  CFBundleRef bundle = CFBundleGetMainBundle();
+  CFStringRef name =
+      CFBundleGetValueForInfoDictionaryKey(bundle, kCFBundleNameKey);
+  CFStringRef ident =
+      CFBundleGetValueForInfoDictionaryKey(bundle, kCFBundleIdentifierKey);
+  if (name == NULL ||
+      ![(id)name isEqualToString:[NSString stringWithUTF8String:"TestApp"]])
+    return -1;
+  if (ident == NULL ||
+      ![(id)ident
+          isEqualToString:[NSString
+                              stringWithUTF8String:"com.yourcompany.TestApp"]])
+    return -2;
+  return 0;
+}
+
 int test_CFBundleCopyResourceURLsOfType() {
 #ifdef DEFINE_ME_WHEN_BUILDING_ON_MACOS
-  const char *app = path_test_app();
-  CFURLRef appURL = CFURLCreateFromFileSystemRepresentation(
-      NULL, (const UInt8 *)app, strlen(app), true);
-  CFBundleRef bundle = CFBundleCreate(NULL, appURL);
-  CFRelease(appURL);
-#else
-  CFBundleRef bundle = CFBundleGetMainBundle();
+  // macOS finds no resources in an iOS app's flat bundle.
+  return 0;
 #endif
+  CFBundleRef bundle = CFBundleGetMainBundle();
   CFStringRef jpg = CFStringCreateWithCString(NULL, "jpg", 0x0600);
   CFArrayRef urls = CFBundleCopyResourceURLsOfType(bundle, jpg, NULL);
   CFRelease(jpg);
@@ -6716,9 +7990,6 @@ int test_CFBundleCopyResourceURLsOfType() {
     return -4;
   }
   CFRelease(urls);
-#ifdef DEFINE_ME_WHEN_BUILDING_ON_MACOS
-  CFRelease(bundle);
-#endif
   return 0;
 }
 
@@ -6975,6 +8246,27 @@ int test_NSString_stringByReplacingOccurrencesOfString_options_range() {
   return 0;
 }
 
+int test_NSString_stringByReplacingCharactersInRange() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSString *str = [NSString stringWithUTF8String:"hello world"];
+  NSString *rep = [NSString stringWithUTF8String:"there"];
+  NSString *res = [str stringByReplacingCharactersInRange:NSMakeRange(6, 5)
+                                               withString:rep];
+  if (![res isEqualToString:[NSString stringWithUTF8String:"hello there"]]) {
+    [pool drain];
+    return -1;
+  }
+  res = [str stringByReplacingCharactersInRange:NSMakeRange(0, 0)
+                                     withString:rep];
+  if (![res
+          isEqualToString:[NSString stringWithUTF8String:"therehello world"]]) {
+    [pool drain];
+    return -2;
+  }
+  [pool drain];
+  return 0;
+}
+
 int test_CGLayer() {
   uint8_t pixels[8 * 8 * 4];
   memset(pixels, 0, sizeof(pixels));
@@ -7070,9 +8362,537 @@ int test_CGContext_clip() {
   }
   CGContextRestoreGState(c);
 
+  // The current path, and the clip's bounds in user space.
+  memset(pixels, 0, sizeof(pixels));
+  CGContextSaveGState(c);
+  CGContextTranslateCTM(c, 1, 0);
+  CGContextAddRect(c, CGRectMake(0, 2, 3, 4));
+  CGContextClip(c);
+  CGContextFillRect(c, all);
+  CGRect box = CGContextGetClipBoundingBox(c);
+  if (!CLIP_RED(2, 3) || !CLIP_EMPTY(0, 3) || !CLIP_EMPTY(5, 3) ||
+      !CGRectEqualToRect(box, CGRectMake(0, 2, 3, 4))) {
+    res = -5;
+    goto done;
+  }
+  CGContextRestoreGState(c);
+  box = CGContextGetClipBoundingBox(c);
+  if (!CGRectEqualToRect(box, all)) {
+    res = -6;
+    goto done;
+  }
+
 done:
 #undef CLIP_RED
 #undef CLIP_EMPTY
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  return res;
+}
+
+// Arcs go the right way round: the left half counterclockwise from the top,
+// the right half clockwise, and a whole circle for 2π.
+int test_CGContextAddArc() {
+  uint8_t pixels[8 * 8 * 4];
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 8, 8, 8, 8 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  const float pi = 3.14159265f;
+  int res = 0;
+#define ARC_RED(x, y) (pixels[((y) * 8 + (x)) * 4 + 3] == 255)
+  for (int i = 0; i < 3; i++) {
+    memset(pixels, 0, sizeof(pixels));
+    if (i < 2)
+      CGContextAddArc(c, 4, 4, 3, pi / 2, 3 * pi / 2, i);
+    else
+      CGContextAddArc(c, 4, 4, 3, 0, 2 * pi, 0);
+    CGContextFillPath(c);
+    bool left = ARC_RED(2, 4), right = ARC_RED(5, 4);
+    if (left != (i != 1) || right != (i != 0) || ARC_RED(0, 0)) {
+      res = -1 - i;
+      break;
+    }
+  }
+#undef ARC_RED
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  return res;
+}
+
+// An image mask is drawn in the fill colour where its samples are 0, and
+// clipping to it allows drawing there.
+int test_CGImageMaskCreate() {
+  // 1-bit samples: 0, 1, 0, 1.
+  static const uint8_t samples[1] = {0x50};
+  CGDataProviderRef provider =
+      CGDataProviderCreateWithData(NULL, samples, sizeof(samples), NULL);
+  CGImageRef mask = CGImageMaskCreate(4, 1, 1, 1, 1, provider, NULL, false);
+  CGDataProviderRelease(provider);
+  uint8_t pixels[4 * 4] = {0};
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 4, 1, 8, 4 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  CGContextDrawImage(c, CGRectMake(0, 0, 4, 1), mask);
+  int res = 0;
+  for (int x = 0; x < 4; x++) {
+    uint8_t want = (x & 1) ? 0 : 255;
+    if (pixels[x * 4] != want || pixels[x * 4 + 3] != want) {
+      res = -1 - x;
+      break;
+    }
+  }
+  memset(pixels, 0, sizeof(pixels));
+  CGContextClipToMask(c, CGRectMake(0, 0, 4, 1), mask);
+  CGContextFillRect(c, CGRectMake(0, 0, 4, 1));
+  for (int x = 0; x < 4 && res == 0; x++) {
+    uint8_t want = (x & 1) ? 0 : 255;
+    if (pixels[x * 4] != want || pixels[x * 4 + 3] != want)
+      res = -5 - x;
+  }
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  CGImageRelease(mask);
+  return res;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+// UIKit's top-left origin: the top half filled is the image's first rows.
+int test_UIGraphicsImageContext() {
+  UIGraphicsBeginImageContext(CGSizeMake(4, 4));
+  CGContextRef c = UIGraphicsGetCurrentContext();
+  if (c == NULL)
+    return -1;
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  UIRectFill(CGRectMake(0, 0, 4, 2));
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  if (UIGraphicsGetCurrentContext() != NULL)
+    return -2;
+  CGImageRef cg = [image CGImage];
+  if (cg == NULL || CGImageGetWidth(cg) != 4)
+    return -3;
+  CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+  const uint8_t *p = CFDataGetBytePtr(data);
+  int res = 0;
+  if (p[0] != 255 || p[1] != 0 || p[3] != 255)
+    res = -4;
+  else if (p[3 * 16 + 3] != 0)
+    res = -5;
+  CFRelease(data);
+  return res;
+}
+#endif
+
+int test_NSNumber_small_ints() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSNumber *five = [NSNumber numberWithInt:5];
+  [pool drain];
+  // Like on iOS, small integers are shared and outlive their pool.
+  if ([five intValue] != 5)
+    return -1;
+  pool = [NSAutoreleasePool new];
+  int res = 0;
+  if ([NSNumber numberWithInt:5] != five)
+    res = -2;
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // macOS's tagged pointers share every small number.
+  else if ([NSNumber numberWithInt:100] == [NSNumber numberWithInt:100])
+    res = -3;
+#endif
+  [pool drain];
+  return res;
+}
+
+int test_NSPropertyListSerialization() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSString *key = [NSString stringWithUTF8String:"level"];
+  NSString *value = [NSString stringWithUTF8String:"2"];
+  NSDictionary *dict =
+      [NSDictionary dictionaryWithObjects:[NSArray arrayWithObjects:value, nil]
+                                  forKeys:[NSArray arrayWithObjects:key, nil]];
+  NSString *error = nil;
+  int res = 0;
+  for (NSUInteger fmt = 100; fmt <= 200 && res == 0; fmt += 100) {
+    NSData *data = [NSPropertyListSerialization dataFromPropertyList:dict
+                                                              format:fmt
+                                                    errorDescription:&error];
+    if (data == nil || error != nil) {
+      res = -1;
+    } else {
+      NSUInteger format = 0;
+      NSDictionary *back =
+          [NSPropertyListSerialization propertyListFromData:data
+                                           mutabilityOption:0
+                                                     format:&format
+                                           errorDescription:&error];
+      if (format != fmt || ![back isEqualToDictionary:dict])
+        res = -2;
+    }
+  }
+  // OpenStep can't be written.
+  if (res == 0 &&
+      ([NSPropertyListSerialization dataFromPropertyList:dict
+                                                  format:1
+                                        errorDescription:&error] != nil ||
+       error == nil))
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+int test_NSPropertyListSerialization_unsigned() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSArray *arr = [NSArray
+      arrayWithObjects:[NSNumber numberWithUnsignedLongLong:5000000000ULL],
+                       [NSNumber numberWithUnsignedShort:65535], nil];
+  NSString *error = nil;
+  NSData *data = [NSPropertyListSerialization dataFromPropertyList:arr
+                                                            format:200
+                                                  errorDescription:&error];
+  int res = 0;
+  if (data == nil) {
+    res = -1;
+  } else {
+    NSArray *back = [NSPropertyListSerialization propertyListFromData:data
+                                                     mutabilityOption:0
+                                                               format:NULL
+                                                     errorDescription:&error];
+    if ([[back objectAtIndex:0] unsignedLongLongValue] != 5000000000ULL ||
+        [[back objectAtIndex:1] intValue] != 65535)
+      res = -2;
+  }
+  [pool drain];
+  return res;
+}
+
+int test_NSPropertyListSerialization_mutable_data() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSArray *arr = [NSArray
+      arrayWithObjects:[NSMutableData dataWithBytes:"ab" length:2], nil];
+  NSString *error = nil;
+  NSData *data = [NSPropertyListSerialization dataFromPropertyList:arr
+                                                            format:200
+                                                  errorDescription:&error];
+  int res = 0;
+  if (data == nil) {
+    res = -1;
+  } else {
+    NSArray *back = [NSPropertyListSerialization propertyListFromData:data
+                                                     mutabilityOption:0
+                                                               format:NULL
+                                                     errorDescription:&error];
+    NSData *d = [back objectAtIndex:0];
+    if ([d length] != 2 || memcmp([d bytes], "ab", 2) != 0)
+      res = -2;
+  }
+  [pool drain];
+  return res;
+}
+
+int test_NSPropertyListSerialization_old_date() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  // 1969-07-20, before both 2001 and 1970.
+  NSDate *date = [NSDate dateWithTimeIntervalSinceReferenceDate:-992490140];
+  NSArray *array = [NSArray arrayWithObjects:date, nil];
+  int res = 0;
+  NSString *error = nil;
+  NSData *data = [NSPropertyListSerialization dataFromPropertyList:array
+                                                            format:200
+                                                  errorDescription:&error];
+  NSArray *back = [NSPropertyListSerialization propertyListFromData:data
+                                                   mutabilityOption:0
+                                                             format:NULL
+                                                   errorDescription:&error];
+  if ([[back objectAtIndex:0] timeIntervalSinceReferenceDate] != -992490140)
+    res = -1;
+  [pool drain];
+  return res;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+// Whether the top pixel of a 1x2 image is red (not blue).
+static int top_is_red(UIImage *image) {
+  CFDataRef data =
+      CGDataProviderCopyData(CGImageGetDataProvider([image CGImage]));
+  const uint8_t *p = CFDataGetBytePtr(data);
+  int res = p[0] == 255 && p[2] == 0 && p[4] == 0 && p[6] == 255;
+  CFRelease(data);
+  return res;
+}
+
+// The first row from the top with any ink, in a 60x60 image.
+static int first_inked_row(UIImage *image) {
+  CFDataRef data =
+      CGDataProviderCopyData(CGImageGetDataProvider([image CGImage]));
+  const uint8_t *p = CFDataGetBytePtr(data);
+  int row = -1;
+  for (int y = 0; y < 60 && row < 0; y++) {
+    for (int x = 0; x < 60; x++) {
+      if (p[(y * 60 + x) * 4 + 3] != 0)
+        row = y;
+    }
+  }
+  CFRelease(data);
+  return row;
+}
+
+static int draw_small_X(NSInteger adjustment, CGSize *size) {
+  NSString *s = [NSString stringWithUTF8String:"X"];
+  UIGraphicsBeginImageContext(CGSizeMake(60, 60));
+  CGContextSetRGBFillColor(UIGraphicsGetCurrentContext(), 0, 0, 0, 1);
+  *size = [s drawAtPoint:CGPointMake(0, 0)
+                forWidth:60
+                withFont:[UIFont systemFontOfSize:40]
+                fontSize:10
+           lineBreakMode:0
+      baselineAdjustment:adjustment];
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  return first_inked_row(image);
+}
+
+int test_NSString_drawAtPoint_baselineAdjustment() {
+  CGSize size;
+  int none = draw_small_X(2, &size);
+  // It's measured with the smaller font.
+  CGSize small = [[NSString stringWithUTF8String:"X"]
+      sizeWithFont:[UIFont systemFontOfSize:10]];
+  if (size.height != small.height)
+    return -1;
+  int centers = draw_small_X(1, &size);
+  int baselines = draw_small_X(0, &size);
+  if (none < 0 || !(none < centers && centers < baselines))
+    return -2;
+  return 0;
+}
+
+int test_UITouch_copy() {
+  // Some games keep touches by copying their 56 bytes (iPhone OS 2's size)
+  // and then message the copies.
+  UITouch *touch = [[UITouch alloc] init];
+  uint32_t copy[14];
+  memcpy(copy, touch, sizeof(copy));
+  UITouch *c = (UITouch *)copy;
+  // A new touch has no view (nor window, so no location to compare).
+  int res = [c view] == nil ? 0 : -1;
+  [c locationInView:nil];
+  [touch release];
+  return res;
+}
+
+int test_UIImage_drawAtPoint() {
+  // Red on top, blue below.
+  UIGraphicsBeginImageContext(CGSizeMake(1, 2));
+  CGContextRef c = UIGraphicsGetCurrentContext();
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  UIRectFill(CGRectMake(0, 0, 1, 1));
+  CGContextSetRGBFillColor(c, 0, 0, 1, 1);
+  UIRectFill(CGRectMake(0, 1, 1, 1));
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  if (!top_is_red(image))
+    return -1;
+  // Drawn into another context, it stays the right way up.
+  UIGraphicsBeginImageContext(CGSizeMake(1, 2));
+  [image drawAtPoint:CGPointMake(0, 0)];
+  UIImage *copy = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  if (!top_is_red(copy))
+    return -2;
+  return 0;
+}
+
+// Red on top, blue below, as from test_UIImage_drawAtPoint.
+static UIImage *red_over_blue(void) {
+  UIGraphicsBeginImageContext(CGSizeMake(1, 2));
+  CGContextRef c = UIGraphicsGetCurrentContext();
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  UIRectFill(CGRectMake(0, 0, 1, 1));
+  CGContextSetRGBFillColor(c, 0, 0, 1, 1);
+  UIRectFill(CGRectMake(0, 1, 1, 1));
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  return image;
+}
+
+// Tiles start at the context's origin, and only the rect is drawn.
+int test_UIImage_drawAsPatternInRect() {
+  UIImage *tile = red_over_blue();
+  UIGraphicsBeginImageContext(CGSizeMake(1, 4));
+  [tile drawAsPatternInRect:CGRectMake(0, 1, 1, 3)];
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  CFDataRef data =
+      CGDataProviderCopyData(CGImageGetDataProvider([image CGImage]));
+  const uint8_t *p = CFDataGetBytePtr(data);
+  // Rows from the top: untouched, blue, red, blue.
+  int res = 0;
+  if (p[3] != 0)
+    res = -1;
+  else if (p[6] != 255 || p[4] != 0)
+    res = -2;
+  else if (p[8] != 255 || p[10] != 0)
+    res = -3;
+  else if (p[14] != 255 || p[12] != 0)
+    res = -4;
+  CFRelease(data);
+  return res;
+}
+
+int test_CGImageGetAlphaInfo() {
+  // Files without alpha give images without alpha, as on iOS.
+  UIImage *jpeg =
+      [UIImage imageWithData:UIImageJPEGRepresentation(red_over_blue(), 1)];
+  if (CGImageGetAlphaInfo([jpeg CGImage]) != kCGImageAlphaNoneSkipLast)
+    return -1;
+  UIImage *png = [UIImage imageWithData:UIImagePNGRepresentation(jpeg)];
+  if (CGImageGetAlphaInfo([png CGImage]) != kCGImageAlphaPremultipliedLast)
+    return -2;
+  return 0;
+}
+
+int test_UIImagePNGRepresentation() {
+  NSData *png = UIImagePNGRepresentation(red_over_blue());
+  if ([png length] < 8 || memcmp([png bytes], "\x89PNG", 4) != 0)
+    return -1;
+  if (!top_is_red([UIImage imageWithData:png]))
+    return -2;
+  // Half-transparent red comes back the same (straight alpha in the file).
+  UIGraphicsBeginImageContext(CGSizeMake(1, 1));
+  CGContextSetRGBFillColor(UIGraphicsGetCurrentContext(), 1, 0, 0, 0.5);
+  CGContextFillRect(UIGraphicsGetCurrentContext(), CGRectMake(0, 0, 1, 1));
+  UIImage *half = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  UIImage *back = [UIImage imageWithData:UIImagePNGRepresentation(half)];
+  CFDataRef before =
+      CGDataProviderCopyData(CGImageGetDataProvider([half CGImage]));
+  CFDataRef after =
+      CGDataProviderCopyData(CGImageGetDataProvider([back CGImage]));
+  const uint8_t *b = CFDataGetBytePtr(before);
+  const uint8_t *a = CFDataGetBytePtr(after);
+  int res = 0;
+  for (int i = 0; i < 4; i++) {
+    if (abs(a[i] - b[i]) > 1)
+      res = -3;
+  }
+  CFRelease(before);
+  CFRelease(after);
+  if (UIImagePNGRepresentation(nil) != nil)
+    return -4;
+  return res;
+}
+
+int test_UIImageJPEGRepresentation() {
+  NSData *jpeg = UIImageJPEGRepresentation(red_over_blue(), 1.0);
+  if ([jpeg length] < 2 || memcmp([jpeg bytes], "\xFF\xD8", 2) != 0)
+    return -1;
+  UIImage *back = [UIImage imageWithData:jpeg];
+  if (CGImageGetWidth([back CGImage]) != 1 ||
+      CGImageGetHeight([back CGImage]) != 2)
+    return -2;
+  // Lossy, so only roughly red over blue.
+  CFDataRef data =
+      CGDataProviderCopyData(CGImageGetDataProvider([back CGImage]));
+  const uint8_t *p = CFDataGetBytePtr(data);
+  int res = 0;
+  if (p[0] < 200 || p[2] > 60 || p[4] > 60 || p[6] < 200 || p[3] != 255)
+    res = -3;
+  CFRelease(data);
+  if (UIImageJPEGRepresentation(nil, 0.5) != nil)
+    return -4;
+  return res;
+}
+
+int test_UIProgressView() {
+  UIProgressView *view =
+      [[UIProgressView alloc] initWithFrame:CGRectMake(0, 0, 40, 9)];
+  [view setProgress:2];
+  if ([view progress] != 1)
+    return -1;
+  [view setProgress:0.5];
+  UIGraphicsBeginImageContext(CGSizeMake(40, 9));
+  [view drawRect:[view bounds]];
+  UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  [view release];
+  CFDataRef data =
+      CGDataProviderCopyData(CGImageGetDataProvider([image CGImage]));
+  // The middle row: the filled half is blue, the rest is the white track.
+  const uint8_t *filled = CFDataGetBytePtr(data) + (4 * 40 + 10) * 4;
+  const uint8_t *empty = CFDataGetBytePtr(data) + (4 * 40 + 30) * 4;
+  int res = 0;
+  if (filled[2] < 200 || filled[0] > 100)
+    res = -2;
+  else if (empty[0] != 255 || empty[2] != 255)
+    res = -3;
+  CFRelease(data);
+  return res;
+}
+#endif
+
+// How many pixels a triangle's diagonal edge leaves partly covered.
+static int triangle_edge_pixels(CGContextRef c, uint8_t *pixels) {
+  memset(pixels, 0, 8 * 8 * 4);
+  CGContextMoveToPoint(c, 0, 0);
+  CGContextAddLineToPoint(c, 8, 0);
+  CGContextAddLineToPoint(c, 0, 8);
+  CGContextClosePath(c);
+  CGContextFillPath(c);
+  int partial = 0;
+  for (int i = 0; i < 8 * 8; i++) {
+    if (pixels[i * 4 + 3] != 0 && pixels[i * 4 + 3] != 255)
+      partial++;
+  }
+  return partial;
+}
+
+int test_CGContext_shouldAntialias() {
+  uint8_t pixels[8 * 8 * 4];
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 8, 8, 8, 8 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  int res = 0;
+  if (triangle_edge_pixels(c, pixels) == 0)
+    res = -1;
+  // Part of the graphics state.
+  CGContextSaveGState(c);
+  CGContextSetShouldAntialias(c, false);
+  if (res == 0 && triangle_edge_pixels(c, pixels) != 0)
+    res = -2;
+  CGContextRestoreGState(c);
+  if (res == 0 && triangle_edge_pixels(c, pixels) == 0)
+    res = -3;
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  return res;
+}
+
+// A zero line width strokes one device pixel, whatever the scale.
+int test_CGContext_zero_line_width() {
+#ifdef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // TODO: macOS draws no pixel here. Check iPhone OS.
+  return 0;
+#endif
+  uint8_t pixels[8 * 8 * 4];
+  memset(pixels, 0, sizeof(pixels));
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 8, 8, 8, 8 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  CGContextSetShouldAntialias(c, false);
+  CGContextScaleCTM(c, 4, 4);
+  CGContextSetRGBStrokeColor(c, 1, 0, 0, 1);
+  CGContextSetLineWidth(c, 0);
+  CGContextBeginPath(c);
+  CGContextMoveToPoint(c, 1.125, 0);
+  CGContextAddLineToPoint(c, 1.125, 2);
+  CGContextStrokePath(c);
+  int res = 0;
+  for (int x = 0; x < 8; x++)
+    if ((pixels[(4 * 8 + x) * 4 + 3] != 0) != (x == 4))
+      res = -1 - x;
   CGContextRelease(c);
   CGColorSpaceRelease(rgb);
   return res;
@@ -7151,6 +8971,24 @@ int test_CGContext_paths() {
   CGContextSetBlendMode(c, kCGBlendModeNormal);
   if (!IS(3, 3, 0, 0, 0, 0) || !IS(0, 0, 255, 0, 0, 255))
     return -7;
+
+  // Color keeps the background's luminosity: red on white stays white.
+  CGContextSetRGBFillColor(c, 1, 1, 1, 1);
+  CGContextFillRect(c, CGRectMake(0, 0, 8, 8));
+  CGContextSetBlendMode(c, 14); // kCGBlendModeColor
+  CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+  CGContextFillRect(c, CGRectMake(0, 0, 8, 8));
+  if (!IS(3, 3, 255, 255, 255, 255))
+    return -8;
+  // Luminosity takes the source's: black on red gives black.
+  CGContextSetBlendMode(c, kCGBlendModeNormal);
+  CGContextFillRect(c, CGRectMake(0, 0, 8, 8));
+  CGContextSetBlendMode(c, 15); // kCGBlendModeLuminosity
+  CGContextSetRGBFillColor(c, 0, 0, 0, 1);
+  CGContextFillRect(c, CGRectMake(0, 0, 8, 8));
+  CGContextSetBlendMode(c, kCGBlendModeNormal);
+  if (!IS(3, 3, 0, 0, 0, 255))
+    return -9;
 #undef IS
 #undef PIXEL
 
@@ -7411,6 +9249,58 @@ int test_uname() {
       strcmp(name.machine, machine) != 0) {
     return -2;
   }
+  // The same name from uname, gethostname and sysctlbyname.
+  char host[64], host2[64];
+  len = sizeof(host2);
+  if (gethostname(host, sizeof(host)) != 0 ||
+      sysctlbyname("kern.hostname", host2, &len, NULL, 0) != 0 ||
+      strcmp(name.nodename, host) != 0 || strcmp(host, host2) != 0) {
+    return -2;
+  }
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // An ARM CPU has no x86 features.
+  int has_sse2 = 0;
+  len = sizeof(has_sse2);
+  if (sysctlbyname("hw.optional.sse2", &has_sse2, &len, NULL, 0) != -1 ||
+      errno != ENOENT) {
+    return -3;
+  }
+#endif
+  // One CPU, all of it active.
+  int ncpu = 0, activecpu = 0;
+  len = sizeof(ncpu);
+  if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) != 0 ||
+      sysctlbyname("hw.activecpu", &activecpu, &len, NULL, 0) != 0 ||
+      ncpu < 1 || activecpu != ncpu) {
+    return -4;
+  }
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // An iPhone's ARM11 caches, not the Mac's.
+  int line = 0, mib[2] = {CTL_HW, HW_CACHELINE}, line2 = 0;
+  len = sizeof(line);
+  if (sysctlbyname("hw.cachelinesize", &line, &len, NULL, 0) != 0 ||
+      sysctl(mib, 2, &line2, &len, NULL, 0) != 0 || line != 32 ||
+      line2 != line) {
+    return -5;
+  }
+  int l1d = 0;
+  mib[1] = HW_L1DCACHESIZE;
+  if (sysctl(mib, 2, &l1d, &len, NULL, 0) != 0 || l1d != 16384) {
+    return -6;
+  }
+  // No L2 cache.
+  int l2 = 0;
+  if (sysctlbyname("hw.l2cachesize", &l2, &len, NULL, 0) != -1 ||
+      errno != EINVAL) {
+    return -7;
+  }
+  unsigned long long sizes[10] = {0};
+  len = sizeof(sizes);
+  if (sysctlbyname("hw.cachesize", sizes, &len, NULL, 0) != 0 ||
+      len != sizeof(sizes) || sizes[1] != 16384 || sizes[2] != 0) {
+    return -8;
+  }
+#endif
   return 0;
 }
 
@@ -7456,6 +9346,169 @@ int test_AudioQueueGetCurrentTime() {
   return 0;
 }
 #endif
+
+int test_NSString_initWithData_nil() {
+  // As on iOS: an empty string, not nil.
+  NSString *str = [[NSString alloc] initWithData:nil encoding:4];
+  int res = 0;
+  if (str == nil || [str length] != 0 || strcmp([str UTF8String], "") != 0)
+    res = -1;
+  [str release];
+  return res;
+}
+
+static void *CFRunLoopSource_thread(void *result) {
+  CFRunLoopSourceContext context;
+  memset(&context, 0, sizeof(context));
+  CFRunLoopSourceRef source = CFRunLoopSourceCreate(NULL, 0, &context);
+  if (source == NULL) {
+    *(int *)result = -1;
+    return NULL;
+  }
+  // As ASIHTTPRequest's network thread does, so its run loop keeps running.
+  CFRunLoopRef loop = CFRunLoopGetCurrent();
+  CFRunLoopAddSource(loop, source, kCFRunLoopDefaultMode);
+  CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+  CFRunLoopRemoveSource(loop, source, kCFRunLoopDefaultMode);
+  CFRelease(source);
+  *(int *)result = 0;
+  return NULL;
+}
+
+int test_CFRunLoopSource() {
+  int result = -2;
+  pthread_t thread;
+  pthread_create(&thread, NULL, CFRunLoopSource_thread, &result);
+  pthread_join(thread, NULL);
+  return result;
+}
+
+int test_NSString_dataUsingEncoding() {
+  unsigned short chars[] = {'h', 0xe9};
+  NSString *str = [[NSString alloc] initWithCharactersNoCopy:chars
+                                                      length:2
+                                                freeWhenDone:NO];
+  int res = 0;
+  // UTF-16LE: no byte order mark, no terminator in the length.
+  NSData *data = [str dataUsingEncoding:0x94000100 allowLossyConversion:YES];
+  if ([data length] != 4 || memcmp([data bytes], "h\0\xe9\0", 4) != 0)
+    res = -1;
+  // Plain UTF-16: a byte order mark first.
+  data = [str dataUsingEncoding:10 allowLossyConversion:NO];
+  if ([data length] != 6 || memcmp([data bytes], "\xff\xfeh\0\xe9\0", 6))
+    res = -2;
+  data = [str dataUsingEncoding:4 allowLossyConversion:NO];
+  if ([data length] != 3 || memcmp([data bytes], "h\xc3\xa9", 3) != 0)
+    res = -3;
+  // ASCII can't hold the e acute: nil, or '?' if lossy.
+  if ([str dataUsingEncoding:1 allowLossyConversion:NO] != nil)
+    res = -4;
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // TODO: macOS gives something else here. Check iPhone OS.
+  data = [str dataUsingEncoding:1 allowLossyConversion:YES];
+  if ([data length] != 2 || memcmp([data bytes], "h?", 2) != 0)
+    res = -5;
+#endif
+  [str release];
+  return res;
+}
+
+int test_NSString_initWithCharactersNoCopy() {
+  unsigned short *chars = malloc(4);
+  chars[0] = 'h';
+  chars[1] = 0x3042;
+  NSString *str = [[NSString alloc] initWithCharactersNoCopy:chars
+                                                      length:2
+                                                freeWhenDone:YES];
+  int res = 0;
+  if ([str length] != 2 || [str characterAtIndex:0] != 'h' ||
+      [str characterAtIndex:1] != 0x3042)
+    res = -1;
+  [str release];
+  return res;
+}
+
+int test_NSString_initWithCString_ShiftJIS() {
+  // "a" then HIRAGANA LETTER A (U+3042) in Shift-JIS.
+  NSString *str = [[NSString alloc] initWithCString:"a\x82\xa0" encoding:8];
+  int res = 0;
+  if (str == nil || [str length] != 2 || [str characterAtIndex:1] != 0x3042)
+    res = -1;
+  [str release];
+  return res;
+}
+
+int test_CGFontCreateWithFontName() {
+  NSString *name = [NSString stringWithUTF8String:"Helvetica-Bold"];
+  CGFontRef font = CGFontCreateWithFontName((CFStringRef)name);
+  if (font == NULL)
+    return -1;
+  int em = CGFontGetUnitsPerEm(font);
+  int cap = CGFontGetCapHeight(font);
+  int res = em > 0 && cap > 0 && cap < em ? 0 : -2;
+  CFStringRef full = CGFontCopyFullName(font);
+  CFStringRef ps = CGFontCopyPostScriptName(font);
+  if (res == 0 &&
+      (full == NULL || ps == NULL || [(NSString *)full length] == 0 ||
+       [(NSString *)ps length] == 0))
+    res = -3;
+  if (full)
+    CFRelease(full);
+  if (ps)
+    CFRelease(ps);
+  CGFontRelease(font);
+  return res;
+}
+
+// Drawing glyphs moves the text position on by their advances.
+int test_CGContextGetTextPosition() {
+  uint8_t pixels[8 * 8 * 4];
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef c = CGBitmapContextCreate(pixels, 8, 8, 8, 8 * 4, rgb,
+                                         kCGImageAlphaPremultipliedLast);
+  NSString *name = [NSString stringWithUTF8String:"Helvetica"];
+  CGFontRef font = CGFontCreateWithFontName((CFStringRef)name);
+  CGContextSetFont(c, font);
+  CGContextSetFontSize(c, 10);
+  int res = 0;
+  CGContextSetTextPosition(c, 3, 4);
+  CGPoint p = CGContextGetTextPosition(c);
+  if (p.x != 3 || p.y != 4)
+    res = -1;
+  CGGlyph glyphs[2] = {36, 37};
+  CGContextShowGlyphsAtPoint(c, 1, 2, glyphs, 2);
+  p = CGContextGetTextPosition(c);
+  float one = p.x - 1;
+  if (res == 0 && (one <= 0 || p.y != 2))
+    res = -2;
+  // The advance goes through the text matrix.
+  CGContextSetTextMatrix(c, CGAffineTransformMakeScale(2, 2));
+  CGContextShowGlyphsAtPoint(c, 1, 2, glyphs, 2);
+  p = CGContextGetTextPosition(c);
+  if (res == 0 && (fabs(p.x - 1 - 2 * one) > 0.001 || p.y != 2))
+    res = -3;
+  // CGContextShowGlyphs draws at, and moves on, the text position.
+  CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+  CGContextSetTextPosition(c, 5, 6);
+  CGContextShowGlyphs(c, glyphs, 2);
+  p = CGContextGetTextPosition(c);
+  if (res == 0 && (fabs(p.x - 5 - one) > 0.001 || p.y != 6))
+    res = -4;
+  CGFontRelease(font);
+  CGContextRelease(c);
+  CGColorSpaceRelease(rgb);
+  return res;
+}
+
+int test_asctime() {
+  time_t t = 1764175980; // 2025-11-26 16:53:00 UTC, a Wednesday
+  if (strcmp(asctime(gmtime(&t)), "Wed Nov 26 16:53:00 2025\n") != 0)
+    return -1;
+  t = 0;
+  if (strcmp(asctime(gmtime(&t)), "Thu Jan  1 00:00:00 1970\n") != 0)
+    return -2;
+  return 0;
+}
 
 int test_strftime() {
   struct tm tm;
@@ -7701,6 +9754,28 @@ int test_NSInvocation() {
 
   [pool drain];
   return 0;
+}
+
+int test_NSTimer_invocation() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  InvocationTarget *target = [[InvocationTarget new] autorelease];
+  SEL sel = NSSelectorFromString([NSString stringWithUTF8String:"storeValue:"]);
+  NSInvocation *inv = [NSInvocation
+      invocationWithMethodSignature:[target methodSignatureForSelector:sel]];
+  [inv setTarget:target];
+  [inv setSelector:sel];
+  NSObject *val = [[NSObject new] autorelease];
+  [inv setArgument:&val atIndex:2];
+  NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:60
+                                                invocation:inv
+                                                   repeats:YES];
+  [timer fire];
+  int res = target->receivedValue == val ? 0 : -1;
+  if (res == 0 && ![timer isValid])
+    res = -2;
+  [timer invalidate];
+  [pool drain];
+  return res;
 }
 
 int test_NSInvocation_scalarArguments() {
@@ -8035,6 +10110,19 @@ int test_NSKeyedArchiver_NSDate() {
   NSData *data = [NSKeyedArchiver archivedDataWithRootObject:date];
   NSDate *copy = [NSKeyedUnarchiver unarchiveObjectWithData:data];
   int res = [copy timeIntervalSinceReferenceDate] == 123456.75 ? 0 : -1;
+  [pool drain];
+  return res;
+}
+
+// Data inside an array is archived and comes back with the same bytes.
+int test_NSKeyedArchiver_NSData() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  const char bytes[] = {1, 2, 3, 0, 4};
+  NSData *data = [NSData dataWithBytes:bytes length:sizeof(bytes)];
+  NSArray *array = [NSArray arrayWithObject:data];
+  NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:array];
+  NSArray *copy = [NSKeyedUnarchiver unarchiveObjectWithData:archive];
+  int res = [[copy objectAtIndex:0] isEqualToData:data] ? 0 : -1;
   [pool drain];
   return res;
 }
@@ -9061,6 +11149,67 @@ cleanup:
   return result;
 }
 
+static NSDictionary *game(const char *name, bool free, int price) {
+  NSArray *keys =
+      [NSArray arrayWithObjects:[NSString stringWithUTF8String:"name"],
+                                [NSString stringWithUTF8String:"isFree"],
+                                [NSString stringWithUTF8String:"price"], nil];
+  NSArray *values =
+      [NSArray arrayWithObjects:[NSString stringWithUTF8String:name],
+                                [NSNumber numberWithBool:free],
+                                [NSNumber numberWithInt:price], nil];
+  return [NSDictionary dictionaryWithObjects:values forKeys:keys];
+}
+
+static int count_matching(NSArray *games, const char *format, ...) {
+  // Only %@ and %K strings are passed by these tests.
+  va_list ap;
+  va_start(ap, format);
+  id arg = va_arg(ap, id);
+  va_end(ap);
+  NSString *f = [NSString stringWithUTF8String:format];
+  NSPredicate *p = [NSPredicate predicateWithFormat:f, arg];
+  return (int)[[games filteredArrayUsingPredicate:p] count];
+}
+
+int test_NSPredicate() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSArray *games = [NSArray arrayWithObjects:game("Solitaire", true, 0),
+                                             game("Mahjongg", false, 199),
+                                             game("NinJump", false, 99), nil];
+  NSString *jump = [NSString stringWithUTF8String:"jump"];
+  NSString *price = [NSString stringWithUTF8String:"price"];
+  int res = 0;
+  if (count_matching(games, "isFree == YES", nil) != 1)
+    res = -1;
+  else if (count_matching(games, "isFree == NO", nil) != 2)
+    res = -2;
+  else if (count_matching(games, "price > 50 AND NOT (price >= 199)", nil) != 1)
+    res = -3;
+  else if (count_matching(games, "name CONTAINS[c] %@", jump) != 1 ||
+           count_matching(games, "name CONTAINS %@", jump) != 0)
+    res = -4;
+  else if (count_matching(games, "%K < 100 || name BEGINSWITH 'Mah'", price) !=
+           3)
+    res = -5;
+  else if (count_matching(games, "name == \"Mahjongg\"", nil) != 1 ||
+           count_matching(games, "name != nil", nil) != 3)
+    res = -6;
+  else if (![[NSPredicate
+               predicateWithFormat:[NSString stringWithUTF8String:"SELF == 3"]]
+               evaluateWithObject:[NSNumber numberWithInt:3]])
+    res = -7;
+  else if (count_matching(games, "name MATCHES %@",
+                          [NSString stringWithUTF8String:"M[a-z]+g"]) != 1 ||
+           count_matching(games, "name MATCHES %@",
+                          [NSString stringWithUTF8String:"Mah"]) != 0 ||
+           count_matching(games, "name MATCHES[c] %@",
+                          [NSString stringWithUTF8String:"nin.*"]) != 1)
+    res = -8;
+  [pool drain];
+  return res;
+}
+
 // clang-format off
 static void *pipe_writer(void *write_fd) {
   usleep(10000);
@@ -9126,6 +11275,119 @@ int test_pipe() {
   return 0;
 }
 
+int test_NSFileManager_destinationOfSymbolicLink() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *missing = [NSString stringWithUTF8String:"/does/not/exist"];
+  NSError *error = nil;
+  int res = 0;
+  // A real path that isn't a symbolic link.
+  if ([fm destinationOfSymbolicLinkAtPath:NSHomeDirectory() error:&error] ||
+      !error)
+    res = -1;
+  error = nil;
+  if (res == 0 &&
+      ([fm destinationOfSymbolicLinkAtPath:missing error:&error] ||
+       [error code] != 260))
+    res = -2;
+  if (res == 0 &&
+      [fm destinationOfSymbolicLinkAtPath:missing error:NULL])
+    res = -3;
+  [pool drain];
+  return res;
+}
+
+int test_NSValue_getValue() {
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  // UIKit's NSValue methods.
+  CGRect r = {{0, 0}, {0, 0}};
+  [[NSValue valueWithCGRect:CGRectMake(1, 2, 3, 4)] getValue:&r];
+  if (r.origin.x != 1 || r.origin.y != 2 || r.size.width != 3 ||
+      r.size.height != 4)
+    return -1;
+  CGPoint p = {0, 0};
+  [[NSValue valueWithCGPoint:CGPointMake(5, 6)] getValue:&p];
+  if (p.x != 5 || p.y != 6)
+    return -2;
+#endif
+  int i = 0;
+  [[NSNumber numberWithInt:-7] getValue:&i];
+  if (i != -7)
+    return -3;
+  double d = 0;
+  [[NSNumber numberWithDouble:0.25] getValue:&d];
+  if (d != 0.25)
+    return -4;
+  return 0;
+}
+
+int test_NSValue_nonretainedObject() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSObject *obj = [NSObject new];
+  NSValue *a = [NSValue valueWithNonretainedObject:obj];
+  NSValue *b = [NSValue valueWithNonretainedObject:obj];
+  int res = 0;
+  if ([obj retainCount] != 1)
+    res = -1;
+  else if ([a nonretainedObjectValue] != obj || [a pointerValue] != obj)
+    res = -2;
+  else if (a == b || ![a isEqual:b] || [a hash] != [b hash])
+    res = -3;
+  else if ([a isEqual:[NSValue valueWithNonretainedObject:pool]] ||
+           [a isEqual:[NSNumber numberWithInt:(int)obj]])
+    res = -4;
+  // Usable as a dictionary key for the object.
+  NSMutableDictionary *dict = [NSMutableDictionary new];
+  [dict setObject:obj forKey:a];
+  if (res == 0 && [dict objectForKey:b] != obj)
+    res = -5;
+  [dict release];
+  [obj release];
+  [pool drain];
+  return res;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+int test_CGImageSource() {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSURL *url = [NSURL
+      fileURLWithPath:[NSString
+                          stringWithUTF8String:"test_1x1_black_pixel.jpg"]];
+  NSURL *missing = [NSURL
+      fileURLWithPath:[NSString stringWithUTF8String:"/does/not/exist.png"]];
+  int res = 0;
+  CGImageSourceRef source = CGImageSourceCreateWithURL((CFURLRef)url, NULL);
+  if (source == NULL || CGImageSourceGetStatus(source) != 0)
+    res = -1;
+  CFDictionaryRef props =
+      res ? NULL : CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+  int width = 0;
+  if (res == 0 &&
+      (props == NULL ||
+       !CFNumberGetValue(CFDictionaryGetValue(props,
+                                              kCGImagePropertyPixelWidth),
+                         kCFNumberIntType, &width) ||
+       width != 1 ||
+       CFDictionaryGetValue(props, kCGImagePropertyOrientation) != NULL))
+    res = -2;
+  CGImageRef image =
+      res ? NULL : CGImageSourceCreateImageAtIndex(source, 0, NULL);
+  if (res == 0 && (image == NULL || CGImageGetWidth(image) != 1 ||
+                   CGImageSourceCreateImageAtIndex(source, 1, NULL) != NULL))
+    res = -3;
+  if (res == 0 && CGImageSourceCreateWithURL((CFURLRef)missing, NULL))
+    res = -4;
+  if (image)
+    CGImageRelease(image);
+  if (props)
+    CFRelease(props);
+  if (source)
+    CFRelease(source);
+  [pool drain];
+  return res;
+}
+#endif
+
 #define FUNC_DEF(func)                                                         \
   { &func, #func }
 struct {
@@ -9153,6 +11415,32 @@ struct {
     FUNC_DEF(test_NSError),
     FUNC_DEF(test_NSURLConnection_offline),
     FUNC_DEF(test_NSNumber_objCType),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_CALayer_drawInContext),
+    FUNC_DEF(test_CALayer_border),
+    FUNC_DEF(test_CALayer_presentationLayer),
+    FUNC_DEF(test_CALayer_contentsScale),
+    FUNC_DEF(test_CALayer_sublayerTransform),
+    FUNC_DEF(test_CALayer_dynamic_properties),
+    FUNC_DEF(test_UIScreen_displayLink),
+    FUNC_DEF(test_GKSession),
+    FUNC_DEF(test_UITextField_leftView),
+    FUNC_DEF(test_CALayer_setNeedsDisplayInRect),
+    FUNC_DEF(test_CALayer_layoutSublayers),
+    FUNC_DEF(test_UIView_move_notifications),
+#endif
+    FUNC_DEF(test_NSDate_before_1970),
+    FUNC_DEF(test_NSDate_timeIntervalSinceDate),
+    FUNC_DEF(test_NSURLRequest_HTTPShouldHandleCookies),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_NSTimer_invalidate_twice),
+    FUNC_DEF(test_UIPickerView_rows),
+    FUNC_DEF(test_UIDatePicker),
+    FUNC_DEF(test_CALayer_renderInContext),
+    FUNC_DEF(test_CALayer_setValue_forKeyPath),
+#endif
+    FUNC_DEF(test_NSClassFromString),
+    FUNC_DEF(test_setValue_forKeyPath),
     FUNC_DEF(test_valueForKey),
     FUNC_DEF(test_NSString_ranges_and_encodings),
     FUNC_DEF(test_NSData_description),
@@ -9167,6 +11455,8 @@ struct {
     FUNC_DEF(test_strtof),
     FUNC_DEF(test_sem),
     FUNC_DEF(test_mtsem),
+    FUNC_DEF(test_sem_wait_cancel),
+    FUNC_DEF(test_pthread_cleanup_push),
     FUNC_DEF(test_thread_suspend_resume),
     FUNC_DEF(test_CGAffineTransform),
     FUNC_DEF(test_strncpy),
@@ -9179,6 +11469,10 @@ struct {
     FUNC_DEF(test_mktemp),
     FUNC_DEF(test_basename),
     FUNC_DEF(test_getpeername),
+    FUNC_DEF(test_connect_udp),
+    FUNC_DEF(test_gethostbyname),
+    FUNC_DEF(test_dlsym_main_only),
+    FUNC_DEF(test_recvfrom_blocking),
     FUNC_DEF(test_wcstol),
     FUNC_DEF(test_dirent),
     FUNC_DEF(test_scandir),
@@ -9188,13 +11482,30 @@ struct {
     FUNC_DEF(test_swprintf),
     FUNC_DEF(test_realpath),
     FUNC_DEF(test_ungetc),
+    FUNC_DEF(test_fread_after_fclose),
     FUNC_DEF(test_fscanf),
     FUNC_DEF(test_fscanf_new),
     FUNC_DEF(test_fscanf_eof_before_match),
     FUNC_DEF(test_fscanf_eof_during_match),
     FUNC_DEF(test_fscanf_match_then_eof),
     FUNC_DEF(test_CFStringFind),
+    FUNC_DEF(test_CFStringCreateWithCharacters),
     FUNC_DEF(test_strcspn),
+    FUNC_DEF(test_sbrk),
+    FUNC_DEF(test_CFAbsoluteTimeGetGregorianDate),
+    FUNC_DEF(test_mktime_range),
+    FUNC_DEF(test_mktime_normalizes),
+    FUNC_DEF(test_chmod_rmdir),
+    FUNC_DEF(test_CFGetTypeID),
+    FUNC_DEF(test_NSDate_descriptionWithCalendarFormat),
+    FUNC_DEF(test_CFStringGetBytes_wide),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_CFHostStartInfoResolution),
+#endif
+    FUNC_DEF(test_OSAtomic_bits_and_spin_lock),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_AudioUnit_mixer),
+#endif
     FUNC_DEF(test_mbstowcs),
     FUNC_DEF(test_CFMutableString),
     FUNC_DEF(test_fwrite),
@@ -9222,6 +11533,8 @@ struct {
     FUNC_DEF(test_NSConditionLock_tryLockWhenCondition),
     FUNC_DEF(test_NSConditionLock_tryLock_contended),
     FUNC_DEF(test_NSConditionLock_producer_consumer),
+    FUNC_DEF(test_NSThread_isMainThread),
+    FUNC_DEF(test_kCFAbsoluteTimeIntervalSince1970),
     FUNC_DEF(test_NSThread_isExecuting_isFinished),
     FUNC_DEF(test_NSThread_exit_pthread_exit),
     FUNC_DEF(test_NSOperationQueue),
@@ -9233,6 +11546,7 @@ struct {
     FUNC_DEF(test_NSMutableSet_addObjectsFromArray),
     FUNC_DEF(test_class_cluster_subclasses),
     FUNC_DEF(test_NSDictionary_values),
+    FUNC_DEF(test_NSDictionary_objectsAndKeys_empty),
     FUNC_DEF(test_CFMutableDictionary_NullCallbacks),
     FUNC_DEF(test_CFMutableDictionary_CustomCallbacks_PrimitiveTypes),
     FUNC_DEF(test_CFMutableDictionary_CustomCallbacks_CFTypes),
@@ -9245,22 +11559,45 @@ struct {
     FUNC_DEF(test_setjmp),
     FUNC_DEF(test_inet_addr),
     FUNC_DEF(test_inet_ntop),
+    FUNC_DEF(test_inet_ntoa),
     FUNC_DEF(test_inet_pton),
     FUNC_DEF(test_CFURL),
     FUNC_DEF(test_CFNumberCompare_simple),
     FUNC_DEF(test_CFNumberCompare_extended),
     FUNC_DEF(test_memset_pattern),
     FUNC_DEF(test_CGGeometry),
+    FUNC_DEF(test_CFBundle_info_keys),
     FUNC_DEF(test_CFBundleCopyResourceURLsOfType),
     FUNC_DEF(test_CFURLHasDirectoryPath),
     FUNC_DEF(test_CGImage_JPEG),
     FUNC_DEF(test_CGContext_paths),
+    FUNC_DEF(test_CGContext_shouldAntialias),
+    FUNC_DEF(test_CGContext_zero_line_width),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_UIGraphicsImageContext),
+    FUNC_DEF(test_UIProgressView),
+    FUNC_DEF(test_UIImage_drawAtPoint),
+    FUNC_DEF(test_UITouch_copy),
+    FUNC_DEF(test_NSString_drawAtPoint_baselineAdjustment),
+    FUNC_DEF(test_UIImage_drawAsPatternInRect),
+    FUNC_DEF(test_UIImagePNGRepresentation),
+    FUNC_DEF(test_CGImageGetAlphaInfo),
+    FUNC_DEF(test_UIImageJPEGRepresentation),
+#endif
+    FUNC_DEF(test_NSPropertyListSerialization),
+    FUNC_DEF(test_NSPropertyListSerialization_unsigned),
+    FUNC_DEF(test_NSPropertyListSerialization_mutable_data),
+    FUNC_DEF(test_NSPropertyListSerialization_old_date),
+    FUNC_DEF(test_NSNumber_small_ints),
     FUNC_DEF(test_CGContext_clip),
+    FUNC_DEF(test_CGContextAddArc),
+    FUNC_DEF(test_CGImageMaskCreate),
     FUNC_DEF(test_CGLayer),
     FUNC_DEF(test_NSMutableString_deleteCharactersInRange),
     FUNC_DEF(test_NSMutableString_insertString_atIndex),
     FUNC_DEF(test_NSString_stringByReplacingOccurrencesOfString),
     FUNC_DEF(test_NSString_stringByReplacingOccurrencesOfString_options_range),
+    FUNC_DEF(test_NSString_stringByReplacingCharactersInRange),
     FUNC_DEF(test_NSString_compare_options),
     FUNC_DEF(test_NSURL_query),
     FUNC_DEF(test_NSString_pathWithComponents),
@@ -9269,18 +11606,28 @@ struct {
 #ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
     FUNC_DEF(test_AudioQueueGetCurrentTime),
 #endif
+    FUNC_DEF(test_asctime),
+    FUNC_DEF(test_CGFontCreateWithFontName),
+    FUNC_DEF(test_CGContextGetTextPosition),
+    FUNC_DEF(test_NSString_initWithData_nil),
+    FUNC_DEF(test_NSString_dataUsingEncoding),
+    FUNC_DEF(test_CFRunLoopSource),
+    FUNC_DEF(test_NSString_initWithCString_ShiftJIS),
+    FUNC_DEF(test_NSString_initWithCharactersNoCopy),
     FUNC_DEF(test_strftime),
     FUNC_DEF(test_wcsftime),
     FUNC_DEF(test_RespondsToSelector),
     FUNC_DEF(test_class_getInstanceMethod),
     FUNC_DEF(test_NSKeyedArchiver_encodeIntForKey),
     FUNC_DEF(test_NSKeyedArchiver_NSDate),
+    FUNC_DEF(test_NSKeyedArchiver_NSData),
     FUNC_DEF(test_NSKeyedArchiver_NSKeyedUnarchiver),
     FUNC_DEF(test_NSKeyedArchiver_NSDictionary_of_NSArray_of_NSStrings),
     FUNC_DEF(test_AutoreleasePool),
     FUNC_DEF(test_NSNumber_stringValue),
     FUNC_DEF(test_NSMethodSignature),
     FUNC_DEF(test_NSInvocation),
+    FUNC_DEF(test_NSTimer_invocation),
     FUNC_DEF(test_NSInvocation_scalarArguments),
     FUNC_DEF(test_NSInvocationOperation_invocation),
     FUNC_DEF(test_NSInvocation_invokeWithTarget),
@@ -9300,6 +11647,15 @@ struct {
     FUNC_DEF(test_fcvt),
     FUNC_DEF(test_tempfile),
     FUNC_DEF(test_pipe),
+    FUNC_DEF(test_NSScanner_scanDouble),
+    FUNC_DEF(test_NSFileManager_destinationOfSymbolicLink),
+    FUNC_DEF(test_NSValue_nonretainedObject),
+    FUNC_DEF(test_NSValue_getValue),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_CGImageSource),
+#endif
+    FUNC_DEF(test_CFURLCreateAbsoluteURLWithBytes),
+    FUNC_DEF(test_NSPredicate),
 };
 // clang-format on
 

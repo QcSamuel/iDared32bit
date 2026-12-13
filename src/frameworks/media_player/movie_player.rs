@@ -6,7 +6,8 @@
 //! `MPMoviePlayerController` etc.
 
 use crate::dyld::{ConstantExports, HostConstant};
-use crate::frameworks::foundation::{ns_string, ns_url, NSInteger, NSTimeInterval};
+use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect};
+use crate::frameworks::foundation::{ns_string, ns_url, NSInteger, NSTimeInterval, NSUInteger};
 use crate::frameworks::uikit::ui_device::{
     UIDeviceOrientation, UIDeviceOrientationLandscapeLeft, UIDeviceOrientationLandscapeRight,
     UIDeviceOrientationPortrait, UIDeviceOrientationUnknown,
@@ -25,16 +26,22 @@ use std::time::{Duration, Instant};
 /// `iphone/iDared32bit/MoviePlayer.swift`. `play` shows a movie file full
 /// screen, with or without controls, in the given orientation (a
 /// `UIInterfaceOrientation`, the same values as `UIDeviceOrientation`'s
-/// for these, or 0 for the game's own), passing touches on to the game if
-/// asked; `finished` says whether it has ended (or was closed by the user,
-/// or stopped); `stop` closes it; `time` and `seek` get and set the time.
+/// for these, or 0 for the game's own), passing touches on to the game and
+/// looping if asked; `finished` says whether it has ended (or was closed by
+/// the user, or stopped); `stop` closes it; `time` and `seek` get and set
+/// the time; `set_paused` pauses or resumes it; `frame` shows it in the
+/// game's view instead of full screen:
+/// that view's top-left, top-right and bottom-left corners in the window's
+/// points, or hidden.
 #[derive(Clone, Copy)]
 struct NativePlayer {
-    play: unsafe extern "C" fn(*const c_char, bool, i32, bool),
+    play: unsafe extern "C" fn(*const c_char, bool, i32, bool, bool),
     finished: unsafe extern "C" fn() -> bool,
     stop: unsafe extern "C" fn(),
     time: unsafe extern "C" fn() -> f64,
     seek: unsafe extern "C" fn(f64),
+    frame: unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, bool),
+    set_paused: unsafe extern "C" fn(bool),
 }
 
 static NATIVE_PLAYER: OnceLock<NativePlayer> = OnceLock::new();
@@ -42,11 +49,13 @@ static NATIVE_PLAYER: OnceLock<NativePlayer> = OnceLock::new();
 /// Called by the iOS app's `main()`, like `idared_set_swiftui_app_picker`.
 #[no_mangle]
 pub extern "C" fn idared_set_movie_player(
-    play: unsafe extern "C" fn(*const c_char, bool, i32, bool),
+    play: unsafe extern "C" fn(*const c_char, bool, i32, bool, bool),
     finished: unsafe extern "C" fn() -> bool,
     stop: unsafe extern "C" fn(),
     time: unsafe extern "C" fn() -> f64,
     seek: unsafe extern "C" fn(f64),
+    frame: unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, bool),
+    set_paused: unsafe extern "C" fn(bool),
 ) {
     let _ = NATIVE_PLAYER.set(NativePlayer {
         play,
@@ -54,7 +63,16 @@ pub extern "C" fn idared_set_movie_player(
         stop,
         time,
         seek,
+        frame,
+        set_paused,
     });
+}
+
+/// Closes the host's movie, if one is playing, when the game ends.
+pub fn stop_host_movie() {
+    if let Some(native) = NATIVE_PLAYER.get() {
+        unsafe { (native.stop)() };
+    }
 }
 
 #[derive(Default)]
@@ -64,10 +82,13 @@ pub struct State {
     /// create or start a player and await some kind of notification, but can't
     /// handle it if that notification happens immediately. This queue lets us
     /// delay such notifications until the app next returns to the run loop,
-    /// which seems to be late enough.
+    /// which seems to be late enough. Each holds a reference to its player
+    /// until it's posted, so a game can release the player meanwhile.
     pending_notifications: VecDeque<(&'static str, id, Instant)>,
     /// The player whose movie the host is playing, retained until it ends.
     native_player: Option<id>,
+    /// Whether that movie is paused.
+    native_paused: bool,
 }
 impl State {
     fn get(env: &mut Environment) -> &mut Self {
@@ -78,11 +99,18 @@ impl State {
 type MPMovieScalingMode = NSInteger;
 type MPMovieControlStyle = NSInteger;
 type MPMovieSourceType = NSInteger;
+type MPMovieRepeatMode = NSInteger;
+const MPMovieRepeatModeNone: MPMovieRepeatMode = 0;
+const MPMovieRepeatModeOne: MPMovieRepeatMode = 1;
 const MPMovieSourceTypeUnknown: MPMovieSourceType = 0;
+
+const MPMovieLoadStatePlayable: NSUInteger = 1 << 0;
+const MPMovieLoadStatePlaythroughOK: NSUInteger = 1 << 1;
 
 type MPMoviePlaybackState = NSInteger;
 const MPMoviePlaybackStateStopped: MPMoviePlaybackState = 0;
 const MPMoviePlaybackStatePlaying: MPMoviePlaybackState = 1;
+const MPMoviePlaybackStatePaused: MPMoviePlaybackState = 2;
 
 const MPMovieControlStyleNone: MPMovieControlStyle = 0;
 /// `MPMovieControlModeHidden`, for `setMovieControlMode:` (iPhone OS 3.1
@@ -96,6 +124,9 @@ pub const MPMoviePlayerPlaybackDidFinishNotification: &str =
 /// Apparently an undocumented, private API. Spore Origins uses it.
 pub const MPMoviePlayerContentPreloadDidFinishNotification: &str =
     "MPMoviePlayerContentPreloadDidFinishNotification";
+/// iPhone OS 3.2's replacement for the one above.
+pub const MPMoviePlayerLoadStateDidChangeNotification: &str =
+    "MPMoviePlayerLoadStateDidChangeNotification";
 pub const MPMoviePlayerScalingModeDidChangeNotification: &str =
     "MPMoviePlayerScalingModeDidChangeNotification";
 /// Never posted, since movies don't really play yet.
@@ -113,6 +144,10 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "_MPMoviePlayerContentPreloadDidFinishNotification",
         HostConstant::NSString(MPMoviePlayerContentPreloadDidFinishNotification),
+    ),
+    (
+        "_MPMoviePlayerLoadStateDidChangeNotification",
+        HostConstant::NSString(MPMoviePlayerLoadStateDidChangeNotification),
     ),
     (
         "_MPMoviePlayerScalingModeDidChangeNotification",
@@ -136,9 +171,14 @@ struct MPMoviePlayerControllerHostObject {
     control_style: MPMovieControlStyle,
     movie_control_mode: NSInteger,
     orientation: UIDeviceOrientation,
+    repeat_mode: MPMovieRepeatMode,
     use_application_audio_session: bool,
     // UIView *, made when first asked for
     background_view: id,
+    /// UIView *, made when first asked for. Once a game has it, the movie
+    /// plays in it (iPhone OS 3.2), unless it's made full screen.
+    view: id,
+    fullscreen: bool,
 }
 impl HostObject for MPMoviePlayerControllerHostObject {}
 
@@ -158,8 +198,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         control_style: 1, // MPMovieControlStyleDefault
         movie_control_mode: 0, // MPMovieControlModeDefault
         orientation: default_orientation(env),
+        repeat_mode: MPMovieRepeatModeNone,
         use_application_audio_session: true,
         background_view: nil,
+        view: nil,
+        fullscreen: false,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -175,9 +218,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, url);
     env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).content_url = url;
 
-    // Act as if loading immediately completed (Spore Origins waits for this).
-    State::get(env).pending_notifications.push_back(
+    // Act as if loading immediately completed (Spore Origins waits for this),
+    // as iPhone OS 3.1 and 3.2+ tell it.
+    retain(env, this);
+    retain(env, this);
+    let pending = &mut State::get(env).pending_notifications;
+    pending.push_back(
         (MPMoviePlayerContentPreloadDidFinishNotification, this, Instant::now())
+    );
+    pending.push_back(
+        (MPMoviePlayerLoadStateDidChangeNotification, this, Instant::now())
     );
 
     this
@@ -186,8 +236,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     let host_obj = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this);
     let (url, background_view) = (host_obj.content_url, host_obj.background_view);
+    let view = host_obj.view;
     release(env, url);
     release(env, background_view);
+    release(env, view);
 
     env.objc.dealloc_object(this, &mut env.mem);
 }
@@ -219,8 +271,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setControlStyle:(MPMovieControlStyle)style {
     env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).control_style = style;
 }
-- (())setFullscreen:(bool)fullsreen {
-    todo_objc_setter!(this, fullsreen);
+- (bool)isFullscreen {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).fullscreen
+}
+- (())setFullscreen:(bool)fullscreen {
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).fullscreen = fullscreen;
+    update_native_frame(env);
 }
 - (bool)shouldAutoplay {
     env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).should_autoplay
@@ -248,6 +304,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+- (MPMovieRepeatMode)repeatMode {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).repeat_mode
+}
+- (())setRepeatMode:(MPMovieRepeatMode)mode {
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).repeat_mode = mode;
+}
+
 // Whether the content is a file or a stream: only a hint for loading it.
 - (MPMovieSourceType)movieSourceType {
     env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).movie_source_type
@@ -257,8 +320,18 @@ pub const CLASSES: ClassExports = objc_classes! {
         source_type;
 }
 
+// Black where there's no movie, as on iOS.
 - (id)view {
-    nil // TODO
+    let view = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).view;
+    if view != nil {
+        return view;
+    }
+    let view: id = msg_class![env; UIView alloc];
+    let view: id = msg![env; view init];
+    let black: id = msg_class![env; UIColor blackColor];
+    () = msg![env; view setBackgroundColor:black];
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).view = view;
+    view
 }
 
 // For the game's own content behind the movie. TODO: it isn't shown, as
@@ -274,8 +347,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     view
 }
 
+// Loading is faked as done at once (see initWithContentURL:).
+- (NSUInteger)loadState {
+    MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
+}
+
 - (MPMoviePlaybackState)playbackState {
-    if State::get(env).native_player == Some(this) {
+    let state = State::get(env);
+    if state.native_player == Some(this) && state.native_paused {
+        MPMoviePlaybackStatePaused
+    } else if state.native_player == Some(this) {
         MPMoviePlaybackStatePlaying
     } else {
         MPMoviePlaybackStateStopped // TODO
@@ -308,7 +389,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     log!("TODO: [(MPMoviePlayerController*){:?} play]", this);
     let state = State::get(env);
     if state.native_player == Some(this) && state.active_player == Some(this) {
-        return; // Already playing.
+        // Already playing, or paused.
+        if std::mem::take(&mut state.native_paused) {
+            unsafe { (NATIVE_PLAYER.get().unwrap().set_paused)(false) };
+        }
+        return;
     }
     if let Some(old) = env.framework_state.media_player.movie_player.active_player {
         let _: () = msg![env; old stop];
@@ -322,6 +407,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    // A repeating movie only ends when it's stopped.
+    if env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).repeat_mode
+        == MPMovieRepeatModeOne
+    {
+        return;
+    }
+
     // Act as if playback immediately completed after 1 second
     // (various apps wait for this, such as BIA and Hero of Sparta).
     let notif = (MPMoviePlayerPlaybackDidFinishNotification, this, Instant::now().checked_add(Duration::from_millis(1000)).unwrap());
@@ -332,11 +424,18 @@ pub const CLASSES: ClassExports = objc_classes! {
             return;
         }
     }
+    retain(env, this);
     State::get(env).pending_notifications.push_back(notif);
 }
 
 - (())pause {
-    log!("TODO: [(MPMoviePlayerController*){:?} pause]", this);
+    let state = State::get(env);
+    if state.native_player == Some(this) {
+        state.native_paused = true;
+        unsafe { (NATIVE_PLAYER.get().unwrap().set_paused)(true) };
+    } else {
+        log!("TODO: [(MPMoviePlayerController*){:?} pause] (faked playback)", this);
+    }
 }
 
 - (())stop {
@@ -346,6 +445,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         // 1 `play` message for the player. In that case, we want to release
         // the active player only once.
         assert!(this == env.framework_state.media_player.movie_player.active_player.take().unwrap());
+        // A faked repeating movie never finished, so it does now.
+        let repeats = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).repeat_mode
+            == MPMovieRepeatModeOne;
+        if repeats && State::get(env).native_player != Some(this) {
+            retain(env, this);
+            State::get(env).pending_notifications.push_back((
+                MPMoviePlayerPlaybackDidFinishNotification,
+                this,
+                Instant::now(),
+            ));
+        }
         release(env, this);
     }
     // The finish notification is still posted, as for the faked playback.
@@ -399,18 +509,19 @@ fn play_natively(env: &mut Environment, this: id) -> bool {
     let Some(&native) = NATIVE_PLAYER.get() else {
         return false;
     };
-    // A stopped movie that hasn't finished closing yet.
+    // A stopped movie that hasn't finished closing yet. Its reference
+    // goes to the notification.
     if let Some(old) = State::get(env).native_player.take() {
         State::get(env).pending_notifications.push_back((
             MPMoviePlayerPlaybackDidFinishNotification,
             old,
             Instant::now(),
         ));
-        release(env, old);
     }
     let host_obj = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this);
     let url = host_obj.content_url;
     let orientation = host_obj.orientation;
+    let repeats = host_obj.repeat_mode == MPMovieRepeatModeOne;
     let controls = host_obj.control_style != MPMovieControlStyleNone
         && host_obj.movie_control_mode != MPMovieControlModeHidden;
     let is_file: bool = msg![env; url isFileURL];
@@ -435,18 +546,86 @@ fn play_natively(env: &mut Environment, this: id) -> bool {
     // On 3.2, touches on a movie without controls reach the game's views,
     // e.g. to skip it. 3.1's player covered the whole screen.
     let passes_touches = !controls && built_for_3_2(env);
-    unsafe { (native.play)(host_path.as_ptr(), controls, orientation, passes_touches) };
+    unsafe {
+        (native.play)(
+            host_path.as_ptr(),
+            controls,
+            orientation,
+            passes_touches,
+            repeats,
+        )
+    };
     retain(env, this);
     State::get(env).native_player = Some(this);
+    State::get(env).native_paused = false;
+    update_native_frame(env);
     true
+}
+
+/// Tells the host player where the movie is, if it plays in its view.
+fn update_native_frame(env: &mut Environment) {
+    let Some(player) = State::get(env).native_player else {
+        return;
+    };
+    let host_obj = env.objc.borrow::<MPMoviePlayerControllerHostObject>(player);
+    let (view, fullscreen) = (host_obj.view, host_obj.fullscreen);
+    if view == nil || fullscreen {
+        return;
+    }
+    let corners = view_corners(env, view);
+    let [(x0, y0), (x1, y1), (x2, y2)] = corners.unwrap_or_default();
+    let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+    let (x2, y2) = (x2 as f64, y2 as f64);
+    let frame = NATIVE_PLAYER.get().unwrap().frame;
+    unsafe { frame(x0, y0, x1, y1, x2, y2, corners.is_some()) };
+}
+
+/// A view's top-left, top-right and bottom-left corners in the window's
+/// points, or [None] if it isn't on screen.
+fn view_corners(env: &mut Environment, view: id) -> Option<[(f32, f32); 3]> {
+    let window: id = msg![env; view window];
+    if window == nil {
+        return None;
+    }
+    let mut current = view;
+    while current != nil {
+        let hidden: bool = msg![env; current isHidden];
+        let alpha: CGFloat = msg![env; current alpha];
+        if hidden || alpha <= 0.0 {
+            return None;
+        }
+        current = msg![env; current superview];
+    }
+    let bounds: CGRect = msg![env; view bounds];
+    let layer: id = msg![env; view layer];
+    let CGRect { origin, size } = bounds;
+    let corners = [
+        origin,
+        CGPoint {
+            x: origin.x + size.width,
+            y: origin.y,
+        },
+        CGPoint {
+            x: origin.x,
+            y: origin.y + size.height,
+        },
+    ];
+    let corners = corners.map(|point| {
+        let point: CGPoint = msg![env; layer convertPoint:point toLayer:nil];
+        (point.x, point.y)
+    });
+    let window = env.window.as_ref()?;
+    Some(corners.map(|point| window.app_point_to_window(point)))
 }
 
 /// For use by `NSRunLoop` via [super::handle_players]: check movie players'
 /// status, send notifications if necessary.
 pub(super) fn handle_players(env: &mut Environment) {
+    update_native_frame(env);
     let finished = State::get(env)
         .native_player
         .filter(|_| unsafe { (NATIVE_PLAYER.get().unwrap().finished)() });
+    // Its reference goes to the notification.
     if let Some(player) = finished {
         let state = State::get(env);
         state.native_player = None;
@@ -474,8 +653,6 @@ pub(super) fn handle_players(env: &mut Environment) {
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
         // TODO: should there be some user info attached?
         let _: () = msg![env; center postNotificationName:name object:object];
-    }
-    if let Some(player) = finished {
-        release(env, player);
+        release(env, object);
     }
 }

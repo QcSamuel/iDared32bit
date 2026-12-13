@@ -17,7 +17,7 @@ use super::cg_color_space::{
 use super::cg_font::{CGFontHostObject, CGFontRef, CGFontRelease, CGFontRetain, CGGlyph};
 use super::cg_gradient::CGGradientRef;
 use super::cg_image::CGImageRef;
-use super::cg_path::{kCGLineCapButt, kCGLineCapRound, kCGLineCapSquare, CGLineCap};
+use super::cg_path::{arc_curves, kCGLineCapButt, kCGLineCapRound, kCGLineCapSquare, CGLineCap};
 use super::{cg_bitmap_context, cg_color, CGFloat, CGPoint, CGRect, CGSize};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::core_foundation::{CFRelease, CFRetain, CFTypeRef};
@@ -136,6 +136,7 @@ type ContextState = (
     CGColorSpaceModel,                    // fill color space
     CGColorSpaceModel,                    // stroke color space
     Option<Rc<tiny_skia::Mask>>,          // clip
+    bool,                                 // should antialias
 );
 
 pub(super) struct CGContextHostObject {
@@ -148,6 +149,8 @@ pub(super) struct CGContextHostObject {
     pub(super) blend_mode: CGBlendMode,
     /// Text transform.
     pub(super) text_transform: Option<CGAffineTransform>,
+    /// Where the next glyph is drawn (not part of the graphics state).
+    pub(super) text_position: CGPoint,
     /// Line/Path data
     pub(super) line_cap: CGLineCap,
     pub(super) line_width: CGFloat,
@@ -159,6 +162,8 @@ pub(super) struct CGContextHostObject {
     pub(super) stroke_color_space: CGColorSpaceModel,
     /// What drawing is limited to, in device space, if anything.
     pub(super) clip: Option<Rc<tiny_skia::Mask>>,
+    /// Whether paths are drawn with smooth edges.
+    pub(super) should_antialias: bool,
     /// The current path, in device space: the transform is applied as points
     /// are added, as on iOS. It isn't part of the graphics state.
     pub(super) path: PathBuilder,
@@ -204,7 +209,11 @@ pub fn CGContextSelectFont(
     );
 }
 
-fn CGContextSetBlendMode(env: &mut Environment, context: CGContextRef, blend_mode: CGBlendMode) {
+pub fn CGContextSetBlendMode(
+    env: &mut Environment,
+    context: CGContextRef,
+    blend_mode: CGBlendMode,
+) {
     env.objc
         .borrow_mut::<CGContextHostObject>(context)
         .blend_mode = blend_mode;
@@ -370,7 +379,7 @@ pub fn CGContextFillEllipseInRect(env: &mut Environment, context: CGContextRef, 
     cg_bitmap_context::fill_ellipse(env, context, rect);
 }
 
-fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
+pub fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
     clip_to_rects(env, context, &[rect]);
 }
 
@@ -387,9 +396,6 @@ fn CGContextClipToRects(
 /// Limits drawing to where it's already allowed and inside one of the rects.
 fn clip_to_rects(env: &mut Environment, context: CGContextRef, rects: &[CGRect]) {
     log_dbg!("Clipping {:?} to {:?}", context, rects);
-    let width = CGBitmapContextGetWidth(env, context);
-    let height = CGBitmapContextGetHeight(env, context);
-    let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
     let mut builder = PathBuilder::new();
     for rect in rects {
         if let Some(rect) = tiny_skia::Rect::from_xywh(
@@ -401,26 +407,149 @@ fn clip_to_rects(env: &mut Environment, context: CGContextRef, rects: &[CGRect])
             builder.push_rect(rect);
         }
     }
-    let transform = cg_bitmap_context::to_skia_transform(host_obj.transform);
-    let mut mask = match host_obj.clip.take() {
-        Some(clip) => Rc::unwrap_or_clone(clip),
-        None => {
-            // An empty bitmap, which nothing can be drawn in anyway.
-            let Some(mut mask) = tiny_skia::Mask::new(width, height) else {
-                return;
-            };
-            mask.data_mut().fill(255);
-            mask
-        }
+    let transform = env.objc.borrow::<CGContextHostObject>(context).transform;
+    let transform = cg_bitmap_context::to_skia_transform(transform);
+    let rule = tiny_skia::FillRule::Winding;
+    intersect_clip(env, context, builder.finish().as_ref(), rule, transform);
+}
+
+/// Limits drawing to where it's already allowed and inside the current
+/// path, which is then cleared, as on iOS.
+fn clip_to_path(env: &mut Environment, context: CGContextRef, rule: tiny_skia::FillRule) {
+    let path = std::mem::take(path(env, context)).finish();
+    // Paths are kept in device space.
+    let transform = tiny_skia::Transform::identity();
+    intersect_clip(env, context, path.as_ref(), rule, transform);
+}
+
+/// Intersects the clip with a path (none: nothing can be drawn).
+fn intersect_clip(
+    env: &mut Environment,
+    context: CGContextRef,
+    path: Option<&tiny_skia::Path>,
+    rule: tiny_skia::FillRule,
+    transform: tiny_skia::Transform,
+) {
+    let Some(mut mask) = take_clip(env, context) else {
+        return;
     };
-    match builder.finish() {
-        Some(path) => {
-            mask.intersect_path(&path, tiny_skia::FillRule::Winding, true, transform);
-        }
+    match path {
+        Some(path) => mask.intersect_path(path, rule, true, transform),
         // Nothing (e.g. only empty rects): nothing can be drawn.
         None => mask.data_mut().fill(0),
     }
-    host_obj.clip = Some(Rc::new(mask));
+    env.objc.borrow_mut::<CGContextHostObject>(context).clip = Some(Rc::new(mask));
+}
+
+/// Takes the clip out of the context to be narrowed, or makes one where all
+/// can be drawn (none for an empty bitmap, where nothing can be anyway).
+fn take_clip(env: &mut Environment, context: CGContextRef) -> Option<tiny_skia::Mask> {
+    let width = CGBitmapContextGetWidth(env, context);
+    let height = CGBitmapContextGetHeight(env, context);
+    let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
+    if let Some(clip) = host_obj.clip.take() {
+        return Some(Rc::unwrap_or_clone(clip));
+    }
+    let mut mask = tiny_skia::Mask::new(width, height)?;
+    mask.data_mut().fill(255);
+    Some(mask)
+}
+
+/// Limits drawing to inside `rect`, scaled by the mask: an image mask's
+/// painted amount, or another image's grey level.
+fn CGContextClipToMask(
+    env: &mut Environment,
+    context: CGContextRef,
+    rect: CGRect,
+    image: CGImageRef,
+) {
+    super::cg_image::refresh(env, image);
+    let Some(mut mask) = take_clip(env, context) else {
+        return;
+    };
+    let inverse = env
+        .objc
+        .borrow::<CGContextHostObject>(context)
+        .transform
+        .invert();
+    let is_mask = super::cg_image::is_mask(&env.objc, image);
+    let image = super::cg_image::borrow_image(&env.objc, image);
+    let (image_width, image_height) = image.dimensions();
+    let width = mask.width() as usize;
+    for (i, coverage) in mask.data_mut().iter_mut().enumerate() {
+        let p = inverse.apply_to_point(CGPoint {
+            x: (i % width) as CGFloat + 0.5,
+            y: (i / width) as CGFloat + 0.5,
+        });
+        let u = (p.x - rect.origin.x) / rect.size.width;
+        let v = (p.y - rect.origin.y) / rect.size.height;
+        // As in drawing: the image's first row is at the top of the rect.
+        let x = (image_width as CGFloat * u).floor() as usize;
+        let y = (image_height as CGFloat * (1.0 - v)).floor() as usize;
+        let inside = (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v);
+        let amount = if inside && x < image_width as usize && y < image_height as usize {
+            let pixel = &image.pixels()[(y * image_width as usize + x) * 4..][..4];
+            pixel[if is_mask { 3 } else { 0 }]
+        } else {
+            0
+        };
+        *coverage = (*coverage as u32 * amount as u32 / 255) as u8;
+    }
+    env.objc.borrow_mut::<CGContextHostObject>(context).clip = Some(Rc::new(mask));
+}
+
+fn CGContextClip(env: &mut Environment, context: CGContextRef) {
+    clip_to_path(env, context, tiny_skia::FillRule::Winding);
+}
+
+fn CGContextEOClip(env: &mut Environment, context: CGContextRef) {
+    clip_to_path(env, context, tiny_skia::FillRule::EvenOdd);
+}
+
+fn CGContextGetClipBoundingBox(env: &mut Environment, context: CGContextRef) -> CGRect {
+    let width = CGBitmapContextGetWidth(env, context);
+    let height = CGBitmapContextGetHeight(env, context);
+    let host_obj = env.objc.borrow::<CGContextHostObject>(context);
+    // The bounds of the pixels that can be drawn, in device space.
+    let (x0, y0, x1, y1) = match &host_obj.clip {
+        None => (0, 0, width, height),
+        Some(mask) => {
+            let w = mask.width();
+            let mut bounds: Option<(u32, u32, u32, u32)> = None;
+            for (i, _) in mask.data().iter().enumerate().filter(|(_, &a)| a != 0) {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let (x0, y0, x1, y1) = bounds.unwrap_or((x, y, x, y));
+                bounds = Some((x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)));
+            }
+            match bounds {
+                Some(bounds) => bounds,
+                // Nothing can be drawn.
+                None => {
+                    return CGRect {
+                        origin: CGPoint {
+                            x: CGFloat::INFINITY,
+                            y: CGFloat::INFINITY,
+                        },
+                        size: CGSize {
+                            width: 0.0,
+                            height: 0.0,
+                        },
+                    }
+                }
+            }
+        }
+    };
+    let rect = CGRect {
+        origin: CGPoint {
+            x: x0 as CGFloat,
+            y: y0 as CGFloat,
+        },
+        size: CGSize {
+            width: (x1 - x0) as CGFloat,
+            height: (y1 - y0) as CGFloat,
+        },
+    };
+    host_obj.transform.invert().apply_to_rect(rect)
 }
 
 pub fn CGContextConcatCTM(
@@ -494,10 +623,11 @@ pub fn CGContextDrawImage(
     rect: CGRect,
     image: CGImageRef,
 ) {
+    super::cg_image::refresh(env, image);
     cg_bitmap_context::draw_image(env, context, rect, image);
 }
 
-fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
+pub fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
     host_obj.state_stack.push((
         host_obj.rgb_fill_color,
@@ -510,11 +640,12 @@ fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
         host_obj.fill_color_space,
         host_obj.stroke_color_space,
         host_obj.clip.clone(),
+        host_obj.should_antialias,
     ));
     CGFontRetain(env, env.objc.borrow::<CGContextHostObject>(context).font);
 }
 
-fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
+pub fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
     // We need to release _old_ font, there are 2 cases:
     // - font hasn't been set between save/restore -> this release corresponds
     // the font retain from save
@@ -533,6 +664,14 @@ fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
     host_obj.fill_color_space = state.7;
     host_obj.stroke_color_space = state.8;
     host_obj.clip = state.9;
+    host_obj.should_antialias = state.10;
+}
+
+// Only paths follow it: rects and ellipses aren't antialiased yet.
+fn CGContextSetShouldAntialias(env: &mut Environment, context: CGContextRef, should: bool) {
+    env.objc
+        .borrow_mut::<CGContextHostObject>(context)
+        .should_antialias = should;
 }
 
 fn CGContextSetInterpolationQuality(
@@ -545,6 +684,11 @@ fn CGContextSetInterpolationQuality(
         context,
         quality
     );
+}
+/// How colours map between colour spaces. Colours are all device RGB here,
+/// with no colour management, so no intent changes what's drawn.
+fn CGContextSetRenderingIntent(_env: &mut Environment, context: CGContextRef, intent: i32) {
+    log_dbg!("CGContextSetRenderingIntent({:?}, {})", context, intent);
 }
 fn CGContextSetAllowsAntialiasing(_env: &mut Environment, context: CGContextRef, allow: bool) {
     log!(
@@ -601,6 +745,18 @@ fn CGContextSetTextMatrix(
         .text_transform = Some(transform);
 }
 
+fn CGContextSetTextPosition(env: &mut Environment, context: CGContextRef, x: CGFloat, y: CGFloat) {
+    env.objc
+        .borrow_mut::<CGContextHostObject>(context)
+        .text_position = CGPoint { x, y };
+}
+
+fn CGContextGetTextPosition(env: &mut Environment, context: CGContextRef) -> CGPoint {
+    env.objc
+        .borrow::<CGContextHostObject>(context)
+        .text_position
+}
+
 fn CGContextShowGlyphsAtPoint(
     env: &mut Environment,
     context: CGContextRef,
@@ -624,6 +780,15 @@ fn CGContextShowGlyphsAtPoint(
         .unwrap_or(CGAffineTransformIdentity);
 
     let font = &env.objc.borrow::<CGFontHostObject>(font).font;
+    // Glyphs are drawn at their advances, without kerning.
+    let advance: f32 = glyph_ids
+        .iter()
+        .map(|g| font.glyph_hor_advance(g.0).unwrap_or(0) as f32)
+        .sum();
+    let advance = text_transform.apply_to_size(CGSize {
+        width: advance * font_size / font.units_per_em() as f32,
+        height: 0.0,
+    });
 
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let fill_color = drawer.rgb_fill_color();
@@ -643,6 +808,23 @@ fn CGContextShowGlyphsAtPoint(
             )
         },
     );
+    drop(drawer);
+    env.objc
+        .borrow_mut::<CGContextHostObject>(context)
+        .text_position = CGPoint {
+        x: x + advance.width,
+        y: y + advance.height,
+    };
+}
+
+fn CGContextShowGlyphs(
+    env: &mut Environment,
+    context: CGContextRef,
+    glyphs: ConstPtr<CGGlyph>,
+    count: GuestUSize,
+) {
+    let CGPoint { x, y } = CGContextGetTextPosition(env, context);
+    CGContextShowGlyphsAtPoint(env, context, x, y, glyphs, count);
 }
 
 fn CGContextShowGlyphsAtPositions(
@@ -684,7 +866,7 @@ pub fn CGContextSetLineCap(env: &mut Environment, context: CGContextRef, cap: CG
 pub fn CGContextSetLineWidth(env: &mut Environment, context: CGContextRef, width: CGFloat) {
     log_dbg!("CGContextSetLineCap({:?}, {})", context, width,);
 
-    assert!(width > 0.0);
+    assert!(width >= 0.0); // Zero draws the thinnest line.
     env.objc
         .borrow_mut::<CGContextHostObject>(context)
         .line_width = width;
@@ -746,6 +928,48 @@ fn CGContextAddCurveToPoint(
     let p = device_point(env, context, x, y);
     if !path(env, context).is_empty() {
         path(env, context).cubic_to(cp1.x, cp1.y, cp2.x, cp2.y, p.x, p.y);
+    }
+}
+
+/// A line from the current point to the arc's start (a move without one),
+/// then the arc.
+#[allow(clippy::too_many_arguments)]
+fn CGContextAddArc(
+    env: &mut Environment,
+    context: CGContextRef,
+    x: CGFloat,
+    y: CGFloat,
+    radius: CGFloat,
+    start_angle: CGFloat,
+    end_angle: CGFloat,
+    clockwise: i32,
+) {
+    let center = CGPoint { x, y };
+    let (start, curves) = arc_curves(center, radius, start_angle, end_angle, clockwise != 0);
+    if path(env, context).is_empty() {
+        CGContextMoveToPoint(env, context, start.x, start.y);
+    } else {
+        CGContextAddLineToPoint(env, context, start.x, start.y);
+    }
+    for [cp1, cp2, p] in curves {
+        CGContextAddCurveToPoint(env, context, cp1.x, cp1.y, cp2.x, cp2.y, p.x, p.y);
+    }
+}
+
+/// A move to the first point, then lines to the others.
+fn CGContextAddLines(
+    env: &mut Environment,
+    context: CGContextRef,
+    points: ConstPtr<CGPoint>,
+    count: GuestUSize,
+) {
+    for i in 0..count {
+        let CGPoint { x, y } = env.mem.read(points + i);
+        if i == 0 {
+            CGContextMoveToPoint(env, context, x, y);
+        } else {
+            CGContextAddLineToPoint(env, context, x, y);
+        }
     }
 }
 
@@ -916,9 +1140,9 @@ fn CGContextStrokeLineSegments(
     CGContextStrokePath(env, context);
 }
 
-type CGGradientDrawingOptions = u32;
+pub type CGGradientDrawingOptions = u32;
 
-fn CGContextDrawLinearGradient(
+pub fn CGContextDrawLinearGradient(
     env: &mut Environment,
     context: CGContextRef,
     gradient: CGGradientRef,
@@ -951,6 +1175,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextClearRect(_, _)),
     export_c_func!(CGContextClipToRect(_, _)),
     export_c_func!(CGContextClipToRects(_, _, _)),
+    export_c_func!(CGContextClip(_)),
+    export_c_func!(CGContextEOClip(_)),
+    export_c_func!(CGContextGetClipBoundingBox(_)),
+    export_c_func!(CGContextClipToMask(_, _, _)),
     export_c_func!(CGContextConcatCTM(_, _)),
     export_c_func!(CGContextGetCTM(_)),
     export_c_func!(CGContextGetUserSpaceToDeviceSpaceTransform(_)),
@@ -961,6 +1189,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSaveGState(_)),
     export_c_func!(CGContextRestoreGState(_)),
     export_c_func!(CGContextSetInterpolationQuality(_, _)),
+    export_c_func!(CGContextSetRenderingIntent(_, _)),
+    export_c_func!(CGContextSetShouldAntialias(_, _)),
     export_c_func!(CGContextSetAllowsAntialiasing(_, _)),
     export_c_func!(CGContextSetShouldSmoothFonts(_, _)),
     export_c_func!(CGContextSetAlpha(_, _)),
@@ -968,6 +1198,9 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetFontSize(_, _)),
     export_c_func!(CGContextSetTextDrawingMode(_, _)),
     export_c_func!(CGContextSetTextMatrix(_, _)),
+    export_c_func!(CGContextSetTextPosition(_, _, _)),
+    export_c_func!(CGContextGetTextPosition(_)),
+    export_c_func!(CGContextShowGlyphs(_, _, _)),
     export_c_func!(CGContextShowGlyphsAtPoint(_, _, _, _, _)),
     export_c_func!(CGContextShowGlyphsAtPositions(_, _, _, _)),
     export_c_func!(CGContextSetLineCap(_, _)),
@@ -977,6 +1210,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextAddLineToPoint(_, _, _)),
     export_c_func!(CGContextAddCurveToPoint(_, _, _, _, _, _, _)),
     export_c_func!(CGContextAddArcToPoint(_, _, _, _, _, _)),
+    export_c_func!(CGContextAddArc(_, _, _, _, _, _, _)),
+    export_c_func!(CGContextAddLines(_, _, _)),
     export_c_func!(CGContextAddRect(_, _)),
     export_c_func!(CGContextAddEllipseInRect(_, _)),
     export_c_func!(CGContextClosePath(_)),

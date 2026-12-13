@@ -205,6 +205,30 @@ pub trait GLES {
         pointer: *const GLvoid,
     );
 
+    // OES_matrix_palette
+    unsafe fn CurrentPaletteMatrixOES(&mut self, index: GLuint);
+    unsafe fn LoadPaletteFromModelViewMatrixOES(&mut self);
+    unsafe fn MatrixIndexPointerOES(
+        &mut self,
+        size: GLint,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    );
+    unsafe fn WeightPointerOES(
+        &mut self,
+        size: GLint,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    );
+    unsafe fn PointSizePointerOES(
+        &mut self,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    );
+
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei);
     unsafe fn DrawElements(
@@ -258,6 +282,8 @@ pub trait GLES {
     unsafe fn TexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *const GLint);
     unsafe fn TexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *const GLfloat);
     unsafe fn TexParameterxv(&mut self, target: GLenum, pname: GLenum, params: *const GLfixed);
+    unsafe fn GetTexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint);
+    unsafe fn GetTexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfloat);
     unsafe fn TexImage2D(
         &mut self,
         target: GLenum,
@@ -290,6 +316,18 @@ pub trait GLES {
         width: GLsizei,
         height: GLsizei,
         border: GLint,
+        image_size: GLsizei,
+        data: *const GLvoid,
+    );
+    unsafe fn CompressedTexSubImage2D(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
         image_size: GLsizei,
         data: *const GLvoid,
     );
@@ -437,7 +475,327 @@ pub trait GLES {
     unsafe fn DeleteFramebuffersOES(&mut self, n: GLsizei, framebuffers: *const GLuint);
     unsafe fn DeleteRenderbuffersOES(&mut self, n: GLsizei, renderbuffers: *const GLuint);
     unsafe fn GenerateMipmapOES(&mut self, target: GLenum);
+    unsafe fn RenderbufferStorageMultisampleAPPLE(
+        &mut self,
+        target: GLenum,
+        samples: GLsizei,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+    );
+    unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self);
     unsafe fn GetBufferParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint);
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid;
     unsafe fn UnmapBufferOES(&mut self, target: GLenum) -> GLboolean;
+
+    // OpenGL ES 2.0 (only what games seen so far use, for ES 2.0 contexts)
+    unsafe fn CreateShader(&mut self, type_: GLenum) -> GLuint;
+    unsafe fn ShaderSource(&mut self, shader: GLuint, source: &str);
+    unsafe fn CompileShader(&mut self, shader: GLuint);
+    unsafe fn DeleteShader(&mut self, shader: GLuint);
+    unsafe fn CreateProgram(&mut self) -> GLuint;
+    unsafe fn AttachShader(&mut self, program: GLuint, shader: GLuint);
+    unsafe fn DetachShader(&mut self, program: GLuint, shader: GLuint);
+    unsafe fn LinkProgram(&mut self, program: GLuint);
+    unsafe fn UseProgram(&mut self, program: GLuint);
+    unsafe fn DeleteProgram(&mut self, program: GLuint);
+    unsafe fn GetShaderiv(&mut self, shader: GLuint, pname: GLenum, params: *mut GLint);
+    unsafe fn GetProgramiv(&mut self, program: GLuint, pname: GLenum, params: *mut GLint);
+    unsafe fn GetShaderInfoLog(&mut self, shader: GLuint) -> String;
+    unsafe fn GetProgramInfoLog(&mut self, program: GLuint) -> String;
+    unsafe fn GetAttribLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint;
+    unsafe fn GetUniformLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint;
+    unsafe fn Uniform1i(&mut self, location: GLint, v0: GLint);
+    unsafe fn Uniform1fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat);
+    unsafe fn Uniform2fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat);
+    unsafe fn Uniform3fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat);
+    unsafe fn Uniform4fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat);
+    unsafe fn Uniform1iv(&mut self, location: GLint, count: GLsizei, value: *const GLint);
+    unsafe fn Uniform2iv(&mut self, location: GLint, count: GLsizei, value: *const GLint);
+    unsafe fn Uniform3iv(&mut self, location: GLint, count: GLsizei, value: *const GLint);
+    unsafe fn Uniform4iv(&mut self, location: GLint, count: GLsizei, value: *const GLint);
+    unsafe fn UniformMatrix3fv(
+        &mut self,
+        location: GLint,
+        count: GLsizei,
+        transpose: GLboolean,
+        value: *const GLfloat,
+    );
+    unsafe fn GetShaderSource(&mut self, shader: GLuint) -> String;
+    /// Gives the size, type and name.
+    unsafe fn GetActiveAttrib(&mut self, program: GLuint, index: GLuint)
+        -> (GLint, GLenum, String);
+    /// Gives the size, type and name.
+    unsafe fn GetActiveUniform(
+        &mut self,
+        program: GLuint,
+        index: GLuint,
+    ) -> (GLint, GLenum, String);
+    unsafe fn BlendFuncSeparate(
+        &mut self,
+        src_rgb: GLenum,
+        dst_rgb: GLenum,
+        src_alpha: GLenum,
+        dst_alpha: GLenum,
+    );
+    unsafe fn BlendEquationSeparate(&mut self, mode_rgb: GLenum, mode_alpha: GLenum);
+    unsafe fn StencilFuncSeparate(&mut self, face: GLenum, func: GLenum, ref_: GLint, mask: GLuint);
+    unsafe fn StencilOpSeparate(
+        &mut self,
+        face: GLenum,
+        sfail: GLenum,
+        dpfail: GLenum,
+        dppass: GLenum,
+    );
+    unsafe fn BindAttribLocation(&mut self, program: GLuint, index: GLuint, name: *const GLchar);
+    unsafe fn BlendColor(
+        &mut self,
+        red: GLclampf,
+        green: GLclampf,
+        blue: GLclampf,
+        alpha: GLclampf,
+    );
+    unsafe fn UniformMatrix4fv(
+        &mut self,
+        location: GLint,
+        count: GLsizei,
+        transpose: GLboolean,
+        value: *const GLfloat,
+    );
+    unsafe fn VertexAttrib4f(
+        &mut self,
+        index: GLuint,
+        x: GLfloat,
+        y: GLfloat,
+        z: GLfloat,
+        w: GLfloat,
+    );
+    unsafe fn EnableVertexAttribArray(&mut self, index: GLuint);
+    unsafe fn DisableVertexAttribArray(&mut self, index: GLuint);
+    unsafe fn GetVertexAttribiv(&mut self, index: GLuint, pname: GLenum, params: *mut GLint);
+    unsafe fn GetVertexAttribPointerv(
+        &mut self,
+        index: GLuint,
+        pname: GLenum,
+        pointer: *mut *mut GLvoid,
+    );
+    unsafe fn VertexAttribPointer(
+        &mut self,
+        index: GLuint,
+        size: GLint,
+        type_: GLenum,
+        normalized: GLboolean,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    );
 }
+
+/// The OpenGL ES 2.0 methods of [GLES] that are passed through as they are,
+/// for an implementation whose bindings are `$gl`. `ShaderSource` and
+/// `GetShaderSource` are left to the implementation.
+macro_rules! es2_passthrough {
+    ($gl:ident) => {
+        unsafe fn CreateShader(&mut self, type_: GLenum) -> GLuint {
+            $gl::CreateShader(type_)
+        }
+        unsafe fn CompileShader(&mut self, shader: GLuint) {
+            $gl::CompileShader(shader)
+        }
+        unsafe fn DeleteShader(&mut self, shader: GLuint) {
+            $gl::DeleteShader(shader)
+        }
+        unsafe fn CreateProgram(&mut self) -> GLuint {
+            $gl::CreateProgram()
+        }
+        unsafe fn AttachShader(&mut self, program: GLuint, shader: GLuint) {
+            $gl::AttachShader(program, shader)
+        }
+        unsafe fn DetachShader(&mut self, program: GLuint, shader: GLuint) {
+            $gl::DetachShader(program, shader)
+        }
+        unsafe fn LinkProgram(&mut self, program: GLuint) {
+            $gl::LinkProgram(program)
+        }
+        unsafe fn UseProgram(&mut self, program: GLuint) {
+            $gl::UseProgram(program)
+        }
+        unsafe fn DeleteProgram(&mut self, program: GLuint) {
+            $gl::DeleteProgram(program)
+        }
+        unsafe fn GetShaderiv(&mut self, shader: GLuint, pname: GLenum, params: *mut GLint) {
+            $gl::GetShaderiv(shader, pname, params)
+        }
+        unsafe fn GetProgramiv(&mut self, program: GLuint, pname: GLenum, params: *mut GLint) {
+            $gl::GetProgramiv(program, pname, params)
+        }
+        unsafe fn GetShaderInfoLog(&mut self, shader: GLuint) -> String {
+            let mut buf = vec![0u8; 4096];
+            let mut len = 0;
+            $gl::GetShaderInfoLog(shader, 4096, &mut len, buf.as_mut_ptr() as *mut _);
+            buf.truncate(len.max(0) as usize);
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+        unsafe fn GetProgramInfoLog(&mut self, program: GLuint) -> String {
+            let mut buf = vec![0u8; 4096];
+            let mut len = 0;
+            $gl::GetProgramInfoLog(program, 4096, &mut len, buf.as_mut_ptr() as *mut _);
+            buf.truncate(len.max(0) as usize);
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+        unsafe fn GetAttribLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
+            $gl::GetAttribLocation(program, name)
+        }
+        unsafe fn GetUniformLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
+            $gl::GetUniformLocation(program, name)
+        }
+        unsafe fn Uniform1i(&mut self, location: GLint, v0: GLint) {
+            $gl::Uniform1i(location, v0)
+        }
+        unsafe fn Uniform1fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat) {
+            $gl::Uniform1fv(location, count, value)
+        }
+        unsafe fn Uniform2fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat) {
+            $gl::Uniform2fv(location, count, value)
+        }
+        unsafe fn Uniform3fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat) {
+            $gl::Uniform3fv(location, count, value)
+        }
+        unsafe fn Uniform4fv(&mut self, location: GLint, count: GLsizei, value: *const GLfloat) {
+            $gl::Uniform4fv(location, count, value)
+        }
+        unsafe fn Uniform1iv(&mut self, location: GLint, count: GLsizei, value: *const GLint) {
+            $gl::Uniform1iv(location, count, value)
+        }
+        unsafe fn Uniform2iv(&mut self, location: GLint, count: GLsizei, value: *const GLint) {
+            $gl::Uniform2iv(location, count, value)
+        }
+        unsafe fn Uniform3iv(&mut self, location: GLint, count: GLsizei, value: *const GLint) {
+            $gl::Uniform3iv(location, count, value)
+        }
+        unsafe fn Uniform4iv(&mut self, location: GLint, count: GLsizei, value: *const GLint) {
+            $gl::Uniform4iv(location, count, value)
+        }
+        unsafe fn UniformMatrix3fv(
+            &mut self,
+            location: GLint,
+            count: GLsizei,
+            transpose: GLboolean,
+            value: *const GLfloat,
+        ) {
+            $gl::UniformMatrix3fv(location, count, transpose, value)
+        }
+        unsafe fn GetActiveAttrib(
+            &mut self,
+            program: GLuint,
+            index: GLuint,
+        ) -> (GLint, GLenum, String) {
+            let mut buf = vec![0u8; 256];
+            let (mut len, mut size, mut type_) = (0, 0, 0);
+            let ptr = buf.as_mut_ptr() as *mut _;
+            $gl::GetActiveAttrib(program, index, 256, &mut len, &mut size, &mut type_, ptr);
+            buf.truncate(len.max(0) as usize);
+            (size, type_, String::from_utf8_lossy(&buf).into_owned())
+        }
+        unsafe fn GetActiveUniform(
+            &mut self,
+            program: GLuint,
+            index: GLuint,
+        ) -> (GLint, GLenum, String) {
+            let mut buf = vec![0u8; 256];
+            let (mut len, mut size, mut type_) = (0, 0, 0);
+            let ptr = buf.as_mut_ptr() as *mut _;
+            $gl::GetActiveUniform(program, index, 256, &mut len, &mut size, &mut type_, ptr);
+            buf.truncate(len.max(0) as usize);
+            (size, type_, String::from_utf8_lossy(&buf).into_owned())
+        }
+        unsafe fn BlendFuncSeparate(
+            &mut self,
+            src_rgb: GLenum,
+            dst_rgb: GLenum,
+            src_alpha: GLenum,
+            dst_alpha: GLenum,
+        ) {
+            $gl::BlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha)
+        }
+        unsafe fn BlendEquationSeparate(&mut self, mode_rgb: GLenum, mode_alpha: GLenum) {
+            $gl::BlendEquationSeparate(mode_rgb, mode_alpha)
+        }
+        unsafe fn StencilFuncSeparate(
+            &mut self,
+            face: GLenum,
+            func: GLenum,
+            ref_: GLint,
+            mask: GLuint,
+        ) {
+            $gl::StencilFuncSeparate(face, func, ref_, mask)
+        }
+        unsafe fn StencilOpSeparate(
+            &mut self,
+            face: GLenum,
+            sfail: GLenum,
+            dpfail: GLenum,
+            dppass: GLenum,
+        ) {
+            $gl::StencilOpSeparate(face, sfail, dpfail, dppass)
+        }
+        unsafe fn BindAttribLocation(
+            &mut self,
+            program: GLuint,
+            index: GLuint,
+            name: *const GLchar,
+        ) {
+            $gl::BindAttribLocation(program, index, name)
+        }
+        unsafe fn BlendColor(&mut self, r: GLclampf, g: GLclampf, b: GLclampf, a: GLclampf) {
+            $gl::BlendColor(r, g, b, a)
+        }
+        unsafe fn UniformMatrix4fv(
+            &mut self,
+            location: GLint,
+            count: GLsizei,
+            transpose: GLboolean,
+            value: *const GLfloat,
+        ) {
+            $gl::UniformMatrix4fv(location, count, transpose, value)
+        }
+        unsafe fn VertexAttrib4f(
+            &mut self,
+            index: GLuint,
+            x: GLfloat,
+            y: GLfloat,
+            z: GLfloat,
+            w: GLfloat,
+        ) {
+            $gl::VertexAttrib4f(index, x, y, z, w)
+        }
+        unsafe fn EnableVertexAttribArray(&mut self, index: GLuint) {
+            $gl::EnableVertexAttribArray(index)
+        }
+        unsafe fn DisableVertexAttribArray(&mut self, index: GLuint) {
+            $gl::DisableVertexAttribArray(index)
+        }
+        unsafe fn GetVertexAttribiv(&mut self, index: GLuint, pname: GLenum, params: *mut GLint) {
+            $gl::GetVertexAttribiv(index, pname, params)
+        }
+        unsafe fn GetVertexAttribPointerv(
+            &mut self,
+            index: GLuint,
+            pname: GLenum,
+            pointer: *mut *mut GLvoid,
+        ) {
+            $gl::GetVertexAttribPointerv(index, pname, pointer)
+        }
+        unsafe fn VertexAttribPointer(
+            &mut self,
+            index: GLuint,
+            size: GLint,
+            type_: GLenum,
+            normalized: GLboolean,
+            stride: GLsizei,
+            pointer: *const GLvoid,
+        ) {
+            $gl::VertexAttribPointer(index, size, type_, normalized, stride, pointer)
+        }
+    };
+}
+pub(super) use es2_passthrough;

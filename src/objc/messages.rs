@@ -36,7 +36,11 @@ pub(super) struct ThreadInitializer {
 }
 
 pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
-    let class_host_object = env.objc.get_host_object(receiver).unwrap();
+    // Only classes matter here, and they all have host objects. A guest copy
+    // of an object (a game can memcpy a UITouch) has none.
+    let Some(class_host_object) = env.objc.get_host_object(receiver) else {
+        return;
+    };
     let Some(&super::ClassHostObject {
         superclass,
         is_metaclass,
@@ -173,6 +177,12 @@ pub fn lookup_imp_for_class(
     loop {
         if class == nil {
             assert!(class != orig_class);
+            if receiver != nil {
+                use crate::frameworks::core_animation::ca_layer;
+                if let Some(imp) = ca_layer::resolve_dynamic_property(env, orig_class, selector) {
+                    return Some(imp);
+                }
+            }
 
             let class_host_object = env.objc.get_host_object(orig_class).unwrap();
             let &super::ClassHostObject {
@@ -343,7 +353,20 @@ Type mismatch when sending message {} to {:?}!
                     }
                 }
             }
-            host_imp.call_from_guest(env)
+            if env.objc.lookup_selector(".cxx_destruct").is_some()
+                && env.objc.lookup_selector("dealloc") == Some(selector)
+            {
+                // They run guest code, so keep the arguments for `dealloc`.
+                let args: [u32; 4] = env.cpu.regs()[0..4].try_into().unwrap();
+                super::call_cxx_destructors(env, receiver);
+                env.cpu.regs_mut()[0..4].copy_from_slice(&args);
+            }
+            host_imp.call_from_guest(env);
+            if !env.objc.cxx_construct_pending.is_empty() && !env.is_unwinding() {
+                let ret = [env.cpu.regs()[0], env.cpu.regs()[1]];
+                super::call_cxx_constructors(env);
+                env.cpu.regs_mut()[0..2].copy_from_slice(&ret);
+            }
         }
         // We can't create a new stack frame, because that would
         // interfere with pass-through of stack arguments.
@@ -445,6 +468,30 @@ pub(super) fn objc_msgSendSuper2(
 
     // Rewrite first argument to match the normal ABI.
     crate::abi::write_next_arg(&mut 0, env.cpu.regs_mut(), &mut env.mem, receiver);
+
+    objc_msgSend_inner(
+        env,
+        receiver,
+        selector,
+        /* super2: */ Some(class),
+        /* tolerate_type_mismatch: */ false,
+        /* skip_initialize: */ false,
+    )
+}
+
+/// Variant of [objc_msgSendSuper2] for methods that return a struct via a
+/// pointer, like [objc_msgSend_stret].
+pub(super) fn objc_msgSendSuper2_stret(
+    env: &mut Environment,
+    _stret: MutVoidPtr,
+    super_ptr: ConstPtr<objc_super>,
+    selector: SEL,
+) {
+    let objc_super { receiver, class } = env.mem.read(super_ptr);
+
+    // Rewrite the receiver argument (after the stret pointer) to match the
+    // normal ABI.
+    crate::abi::write_next_arg(&mut 1, env.cpu.regs_mut(), &mut env.mem, receiver);
 
     objc_msgSend_inner(
         env,

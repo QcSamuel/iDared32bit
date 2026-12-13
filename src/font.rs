@@ -17,9 +17,10 @@ use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::paths;
 use owned_ttf_parser::AsFaceRef;
-use rusttype::{vector, GlyphId, Point, Scale};
+use rusttype::{vector, GlyphId, Point, PositionedGlyph, Scale};
 use std::io::Read;
 
+#[derive(Clone)]
 pub struct Font {
     font: rusttype::Font<'static>,
     scale_factor: f32,
@@ -237,6 +238,12 @@ impl Font {
     pub fn ascent_unscaled(&self) -> f32 {
         self.font.v_metrics_unscaled().ascent
     }
+    /// The height of capital letters, in font units, from the OS/2 table
+    /// (older fonts lack it: then the ascent, which is close).
+    pub fn cap_height_unscaled(&self) -> f32 {
+        let cap_height = self.as_face_ref().capital_height();
+        cap_height.map_or_else(|| self.ascent_unscaled(), f32::from)
+    }
     pub fn descent_unscaled(&self) -> f32 {
         self.font.v_metrics_unscaled().descent
     }
@@ -264,6 +271,16 @@ impl Font {
             rusttype::Font::Owned(f) => f.as_face_ref(),
             _ => unreachable!(),
         }
+    }
+
+    /// A name from the font's `name` table, e.g. the full or PostScript
+    /// name, if it has one that can be read.
+    pub fn name(&self, name_id: u16) -> Option<String> {
+        self.as_face_ref()
+            .names()
+            .into_iter()
+            .filter(|name| name.name_id == name_id)
+            .find_map(|name| name.to_string())
     }
 
     pub fn global_bounding_box(&self) -> (i16, i16, i16, i16) {
@@ -300,15 +317,39 @@ impl Font {
         (v_metrics.ascent - v_metrics.descent, v_metrics.line_gap)
     }
 
+    /// Lay out a line like rusttype's `layout`, but with tabs as whitespace
+    /// up to the next tab stop, every 8 spaces from the line's start, as in
+    /// WebKit, which iPhone OS's string drawing used.
+    fn layout_line(&self, line: &str, scale: Scale, start: Point<f32>) -> Vec<PositionedGlyph<'_>> {
+        if !line.contains('\t') {
+            return self.font.layout(line, scale, start).collect();
+        }
+        let tab = self.font.glyph(' ').scaled(scale).h_metrics().advance_width * 8.0;
+        let mut glyphs = Vec::new();
+        let mut x = 0.0;
+        for (i, part) in line.split('\t').enumerate() {
+            if i > 0 {
+                x = ((x / tab).floor() + 1.0) * tab;
+            }
+            let part_start = Point {
+                x: start.x + x,
+                y: start.y,
+            };
+            glyphs.extend(self.font.layout(part, scale, part_start));
+            if let Some(last) = glyphs.last() {
+                let end = last.position().x + last.unpositioned().h_metrics().advance_width;
+                x = x.max(end - start.x);
+            }
+        }
+        glyphs
+    }
+
     /// Calculate the width of a line. This does not handle newlines!
     fn calculate_line_width(&self, font_size: f32, line: &str) -> f32 {
         let mut line_x_min: f32 = 0.0;
         let mut line_x_max: f32 = 0.0;
 
-        for glyph in self
-            .font
-            .layout(line, self.scale(font_size), Default::default())
-        {
+        for glyph in self.layout_line(line, self.scale(font_size), Default::default()) {
             let position = glyph.position();
             let h_metrics = glyph.unpositioned().h_metrics();
 
@@ -506,7 +547,7 @@ impl Font {
                 TextAlignment::Center => -line_width / 2.0,
                 TextAlignment::Right => -line_width,
             };
-            for glyph in self.font.layout(
+            for glyph in self.layout_line(
                 line_text,
                 self.scale(font_size * oversample),
                 Point {

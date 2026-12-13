@@ -17,9 +17,11 @@ pub const ENOENT: i32 = 2;
 pub const ESRCH: i32 = 3;
 pub const EINTR: i32 = 4;
 pub const EIO: i32 = 5;
+pub const ENXIO: i32 = 6;
 pub const EBADF: i32 = 9;
 pub const ECHILD: i32 = 10;
 pub const EDEADLK: i32 = 11;
+pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
@@ -31,6 +33,7 @@ pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const EPIPE: i32 = 32;
 pub const EAGAIN: i32 = 35;
+pub const EDESTADDRREQ: i32 = 39;
 pub const EPROTONOSUPPORT: i32 = 43;
 pub const ENOTSUP: i32 = 45;
 pub const ENETUNREACH: i32 = 51;
@@ -40,7 +43,9 @@ pub const ETIMEDOUT: i32 = 60;
 pub const ECONNREFUSED: i32 = 61;
 pub const ENAMETOOLONG: i32 = 63;
 pub const EHOSTUNREACH: i32 = 65;
+pub const ENOTEMPTY: i32 = 66;
 pub const EOVERFLOW: i32 = 84;
+pub const EILSEQ: i32 = 92;
 
 #[derive(Default)]
 pub struct State {
@@ -131,6 +136,7 @@ fn strerror(env: &mut Environment, err_num: i32) -> ConstPtr<u8> {
             EPIPE => "Broken pipe",
             EROFS => "Read-only file system",
             EAGAIN => "Resource temporarily unavailable",
+            EDESTADDRREQ => "Destination address required",
             EPROTONOSUPPORT => "Protocol not supported",
             ENOTSUP => "Operation not supported",
             ECONNRESET => "Connection reset by peer",

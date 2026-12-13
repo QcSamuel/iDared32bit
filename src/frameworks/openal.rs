@@ -44,8 +44,10 @@ pub struct State {
     warned_null_device: bool,
     warned_mixer_rate: bool,
     warned_mixer_get_rate: bool,
-    warned_mixer_output_rate_proc: bool,
+    warned_absent_procs: HashSet<String>,
     warned_invalid_host_devices: HashSet<*mut ALCdevice>,
+    /// Set by `alcMacOSXRenderingQuality`, None for the default.
+    rendering_quality: Option<ALint>,
 }
 impl State {
     fn get(env: &mut Environment) -> &mut Self {
@@ -419,11 +421,24 @@ fn alcGetProcAddress(
     {
         Ptr::from_bits(ptr.addr_with_thumb_bit())
     } else {
-        if mangled_func_name == "_alcMacOSMixerOutputRate" {
+        // Not in iPhone OS 2/3's OpenAL: a misspelling, and later iOS
+        // versions' ASA (reverb, occlusion) and source notifications.
+        const ABSENT: &[&str] = &[
+            "_alcMacOSMixerOutputRate",
+            "_alcASAGetListener",
+            "_alcASASetListener",
+            "_alcASAGetSource",
+            "_alcASASetSource",
+            "_alSourceAddNotification",
+            "_alSourceRemoveNotification",
+        ];
+        if ABSENT.contains(&mangled_func_name.as_str()) {
             let state = State::get(env);
-            if !state.warned_mixer_output_rate_proc {
-                log!("Tolerating nonexistent alcMacOSMixerOutputRate() func in alcGetProcAddress(), returning NULL.");
-                state.warned_mixer_output_rate_proc = true;
+            if state.warned_absent_procs.insert(mangled_func_name.clone()) {
+                log!(
+                    "Tolerating nonexistent {}() func in alcGetProcAddress(), returning NULL.",
+                    &mangled_func_name[1..]
+                );
             }
             return Ptr::null();
         }
@@ -897,6 +912,16 @@ fn alcMacOSXGetMixerOutputRate(env: &mut Environment) -> ALdouble {
     }
     0.0
 }
+// Only picks the 3D panning algorithm, which our mixer doesn't model.
+fn alcMacOSXRenderingQuality(env: &mut Environment, value: ALint) {
+    State::get(env).rendering_quality = Some(value);
+}
+fn alcMacOSXGetRenderingQuality(env: &mut Environment) -> ALint {
+    // ALC_MAC_OSX_SPATIAL_RENDERING_QUALITY_LOW ('rdlo'), assumed to be
+    // iPhone OS's default, as it was the cheaper one.
+    const LOW: ALint = 0x72646c6f;
+    State::get(env).rendering_quality.unwrap_or(LOW)
+}
 
 fn alDopplerFactor(env: &mut Environment, value: ALfloat) {
     try_get_context!(env, context);
@@ -939,13 +964,46 @@ fn alcGetEnumValue(
     todo!();
 }
 fn alcGetIntegerv(
-    _env: &mut Environment,
-    _device: MutPtr<GuestALCdevice>,
-    _param: ALenum,
-    _size: ALCsizei,
-    _values: MutPtr<ALCint>,
+    env: &mut Environment,
+    device: MutPtr<GuestALCdevice>,
+    param: ALenum,
+    size: ALCsizei,
+    values: MutPtr<ALCint>,
 ) {
-    todo!();
+    const ALC_MAJOR_VERSION: ALenum = 0x1000;
+    const ALC_MINOR_VERSION: ALenum = 0x1001;
+    const ALC_ATTRIBUTES_SIZE: ALenum = 0x1002;
+    const ALC_ALL_ATTRIBUTES: ALenum = 0x1003;
+
+    if values.is_null() || size <= 0 {
+        return; // ALC_INVALID_VALUE
+    }
+    // The attributes a context gets, ending with 0.
+    let frequency: ALCint = env.openal_manager.device_rate().try_into().unwrap();
+    let attributes = [al::ALC_FREQUENCY, frequency, 0];
+    let result: &[ALCint] = match param {
+        // iPhone OS has OpenAL 1.1.
+        ALC_MAJOR_VERSION => &[1],
+        ALC_MINOR_VERSION => &[1],
+        ALC_ATTRIBUTES_SIZE if !device.is_null() => &[attributes.len() as ALCint],
+        ALC_ALL_ATTRIBUTES if !device.is_null() => &attributes,
+        al::ALC_FREQUENCY if !device.is_null() => &[frequency],
+        _ => {
+            log!(
+                "TODO: alcGetIntegerv({:?}, {:#x}, {}): ignored",
+                device,
+                param,
+                size
+            );
+            return;
+        }
+    };
+    if result.len() > size as usize {
+        return; // ALC_INVALID_VALUE
+    }
+    for (i, &value) in result.iter().enumerate() {
+        env.mem.write(values + i as GuestUSize, value);
+    }
 }
 fn alcIsExtensionPresent(
     _env: &mut Environment,
@@ -1041,6 +1099,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(alBufferDataStatic(_, _, _, _, _)),
     export_c_func!(alcMacOSXMixerOutputRate(_)),
     export_c_func!(alcMacOSXGetMixerOutputRate()),
+    export_c_func!(alcMacOSXRenderingQuality(_)),
+    export_c_func!(alcMacOSXGetRenderingQuality()),
     export_c_func!(alcGetContextsDevice(_)),
     export_c_func!(alcGetCurrentContext()),
     export_c_func!(alcGetEnumValue(_, _)),
