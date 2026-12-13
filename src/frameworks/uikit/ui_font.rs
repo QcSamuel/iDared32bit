@@ -12,7 +12,8 @@ use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{get_static_str, to_rust_string};
 use crate::frameworks::foundation::NSInteger;
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, ClassExports, HostObject, NSZonePtr,
+    autorelease, id, msg, msg_class, nil, objc_classes, retain, Class, ClassExports, HostObject,
+    NSZonePtr,
 };
 use crate::Environment;
 use std::collections::HashMap;
@@ -27,6 +28,9 @@ pub(super) struct State {
     /// The names of the fonts the app bundles, in `fonts` as
     /// [FontKind::App], or [None] if they're not loaded yet.
     app_font_names: Option<Vec<Vec<String>>>,
+    /// Fonts made so far, kept for good, as UIKit does: games keep fonts
+    /// from `fontWithName:size:` and the like without retaining them.
+    cache: HashMap<(Class, FontKind, u32), id>,
 }
 impl State {
     fn get_font_by_kind(&mut self, font_kind: FontKind) -> &Font {
@@ -107,6 +111,22 @@ pub const UITextAlignmentLeft: UITextAlignment = 0;
 pub const UITextAlignmentCenter: UITextAlignment = 1;
 pub const UITextAlignmentRight: UITextAlignment = 2;
 
+/// The one font object for this font and size, made the first time.
+fn cached_font(env: &mut Environment, class: Class, kind: FontKind, size: CGFloat) -> id {
+    let key = (class, kind, size.to_bits());
+    let font = match env.framework_state.uikit.ui_font.cache.get(&key) {
+        Some(&font) => font,
+        None => {
+            let host_object = Box::new(UIFontHostObject { size, kind });
+            let font = env.objc.alloc_object(class, host_object, &mut env.mem);
+            env.framework_state.uikit.ui_font.cache.insert(key, font);
+            font
+        }
+    };
+    retain(env, font);
+    autorelease(env, font)
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -128,37 +148,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)systemFontOfSize:(CGFloat)size {
-    let host_object = UIFontHostObject {
-        size,
-        kind: FontKind::SansRegular,
-    };
-    let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    cached_font(env, this, FontKind::SansRegular, size)
 }
 + (id)boldSystemFontOfSize:(CGFloat)size {
-    let host_object = UIFontHostObject {
-        size,
-        kind: FontKind::SansBold,
-    };
-    let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    cached_font(env, this, FontKind::SansBold, size)
 }
 + (id)italicSystemFontOfSize:(CGFloat)size {
-    let host_object = UIFontHostObject {
-        size,
-        kind: FontKind::SansItalic,
-    };
-    let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    cached_font(env, this, FontKind::SansItalic, size)
 }
 + (id)fontWithName:(id)fontName // NSString*
             size:(CGFloat)fontSize {
-    let host_object = UIFontHostObject {
-        kind: font_kind(env, fontName),
-        size: fontSize,
-    };
-    let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    let kind = font_kind(env, fontName);
+    cached_font(env, this, kind, fontSize)
 }
 
 // For nibs, which have fonts as objects.
@@ -181,10 +182,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)fontWithSize:(CGFloat)size {
     let kind = env.objc.borrow::<UIFontHostObject>(this).kind;
-    let host_object = UIFontHostObject { size, kind };
     let class = msg![env; this class];
-    let new = env.objc.alloc_object(class, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    cached_font(env, class, kind, size)
 }
 
 - (CGFloat)pointSize {
@@ -261,6 +260,12 @@ pub fn font_with_style(
     let font: id = msg_class![env; UIFont alloc];
     *env.objc.borrow_mut::<UIFontHostObject>(font) = UIFontHostObject { size, kind };
     autorelease(env, font)
+}
+
+/// The font for a name, as `fontWithName:size:` finds it, for `CGFont`.
+pub fn font_for_name(env: &mut Environment, name: id) -> Font {
+    let kind = font_kind(env, name);
+    get_font(&mut env.framework_state.uikit.ui_font, kind, "").clone()
 }
 
 /// The font for a name, as for `fontWithName:size:`.
@@ -562,13 +567,14 @@ pub fn draw_in_rect(
 }
 
 fn get_equivalent_font(system_font: &str) -> Option<FontKind> {
-    // Maps every font found in every font family in an iOS 2 Simulator
+    // Maps every font found in every font family in an iOS 2 Simulator,
+    // and some that iPhone OS 3 added
     match system_font {
         // Font Family: Courier
-        "Courier" => None,
-        "Courier-BoldOblique" => None,
-        "Courier-Oblique" => None,
-        "Courier-Bold" => None,
+        "Courier" => Some(FontKind::MonoRegular),
+        "Courier-BoldOblique" => Some(FontKind::MonoBoldItalic),
+        "Courier-Oblique" => Some(FontKind::MonoItalic),
+        "Courier-Bold" => Some(FontKind::MonoBold),
         // Font Family: AppleGothic
         "AppleGothic" => None,
         // Font Family: Arial (iOS also takes the family name)
@@ -598,17 +604,17 @@ fn get_equivalent_font(system_font: &str) -> Option<FontKind> {
         "AmericanTypewriter" => Some(FontKind::MonoRegular),
         "AmericanTypewriter-Bold" => Some(FontKind::MonoBold),
         // Font Family: Helvetica
-        "Helvetica-Oblique" => None,
-        "Helvetica-BoldOblique" => None,
-        "Helvetica" => None,
-        "Helvetica-Bold" => None,
+        "Helvetica-Oblique" => Some(FontKind::SansItalic),
+        "Helvetica-BoldOblique" => Some(FontKind::SansBoldItalic),
+        "Helvetica" => Some(FontKind::SansRegular),
+        "Helvetica-Bold" => Some(FontKind::SansBold),
         // Font Family: Marker Felt
         "Marker Felt" => Some(FontKind::MarkerFelt),
         "MarkerFelt-Thin" => Some(FontKind::MarkerFelt),
         "MarkerFelt-Wide" => Some(FontKind::MarkerFelt),
         // Font Family: Helvetica Neue
-        "HelveticaNeue" => None,
-        "HelveticaNeue-Bold" => None,
+        "HelveticaNeue" => Some(FontKind::SansRegular),
+        "HelveticaNeue-Bold" => Some(FontKind::SansBold),
         // Font Family: DB LCD Temp
         "DBLCDTempBlack" => None,
         // Font Family: Verdana
@@ -622,10 +628,19 @@ fn get_equivalent_font(system_font: &str) -> Option<FontKind> {
         "TimesNewRomanPS-BoldItalicMT" => Some(FontKind::SerifBoldItalic),
         "TimesNewRomanPS-ItalicMT" => Some(FontKind::SerifItalic),
         // Font Family: Georgia
-        "Georgia-Bold" => None,
-        "Georgia" => None,
-        "Georgia-BoldItalic" => None,
-        "Georgia-Italic" => None,
+        "Georgia-Bold" => Some(FontKind::SerifBold),
+        "Georgia" => Some(FontKind::SerifRegular),
+        "Georgia-BoldItalic" => Some(FontKind::SerifBoldItalic),
+        "Georgia-Italic" => Some(FontKind::SerifItalic),
+        // Added in iPhone OS 3.0, with no free equivalent: the right style
+        // of our sans serif, so bold and italic stay so.
+        // Font Family: Trebuchet MS
+        "TrebuchetMS" => Some(FontKind::SansRegular),
+        "TrebuchetMS-Bold" => Some(FontKind::SansBold),
+        "TrebuchetMS-Italic" => Some(FontKind::SansItalic),
+        "Trebuchet-BoldItalic" => Some(FontKind::SansBoldItalic),
+        // Font Family: Arial Rounded MT Bold
+        "ArialRoundedMTBold" => Some(FontKind::SansBold),
         _ => None,
     }
 }

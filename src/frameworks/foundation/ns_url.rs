@@ -5,8 +5,11 @@
  */
 //! `NSURL`.
 
-use super::ns_string::{from_rust_string, get_static_str, to_rust_string};
+use super::ns_string::{from_rust_string, get_static_str, to_rust_string, NSUTF8StringEncoding};
 use super::NSUInteger;
+use crate::frameworks::core_foundation::cf_allocator::kCFAllocatorDefault;
+use crate::frameworks::core_foundation::cf_string::kCFStringEncodingUTF8;
+use crate::frameworks::core_foundation::cf_url::CFURLCreateStringByAddingPercentEscapes;
 use crate::fs::{GuestPath, GuestPathBuf};
 use crate::mem::MutPtr;
 use crate::objc::{
@@ -112,10 +115,59 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     // FIXME: this should parse the URL
-    assert!(!to_rust_string(env, url).starts_with("file:")); // TODO
+    // file:///path and file://localhost/path are file URLs.
+    let string = to_rust_string(env, url);
+    if let Some(rest) = string.strip_prefix("file://") {
+        let path = rest.strip_prefix("localhost").unwrap_or(rest);
+        if path.starts_with('/') && !path.contains(['?', '#']) {
+            let path = from_rust_string(env, path.to_string());
+            let decoded: id = msg![env; path stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+            release(env, path);
+            if decoded == nil {
+                release(env, this);
+                return nil;
+            }
+            retain(env, decoded);
+            *env.objc.borrow_mut(this) = NSURLHostObject::FileURL {
+                ns_string: decoded,
+                working_directory: env.fs.working_directory().into(),
+                relative: nil,
+            };
+            return this;
+        }
+    }
     let url: id = msg![env; url copy];
     *env.objc.borrow_mut(this) = NSURLHostObject::OtherURL { ns_string: url };
     this
+}
+
+// The path is escaped as a path, so `?` and `#` in it are escaped too.
+- (id)initWithScheme:(id)scheme // NSString*
+                host:(id)host // NSString*
+                path:(id)path { // NSString*
+    let to_escape = get_static_str(env, "?");
+    let path = CFURLCreateStringByAddingPercentEscapes(
+        env,
+        kCFAllocatorDefault,
+        path,
+        nil,
+        to_escape,
+        kCFStringEncodingUTF8,
+    );
+    let path_str = to_rust_string(env, path);
+    let slash = if path_str.starts_with('/') { "" } else { "/" };
+    let string = format!(
+        "{}://{}{}{}",
+        to_rust_string(env, scheme),
+        to_rust_string(env, host),
+        slash,
+        path_str,
+    );
+    release(env, path);
+    let string = from_rust_string(env, string);
+    let res: id = msg![env; this initWithString:string];
+    release(env, string);
+    res
 }
 
 - (id)initWithString:(id)url // NSString*
@@ -186,11 +238,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { ns_string, .. } => ns_string,
         NSURLHostObject::OtherURL { ns_string } => {
-            // TODO: Support full URLs, not only ones that are just a path.
-            // FIXME: This should do unescaping.
-            // TODO: Avoid copy.
-            assert!(to_rust_string(env, ns_string).starts_with('/'));
-            ns_string
+            let url = to_rust_string(env, ns_string).to_string();
+            let (scheme, authority, path, _, _) = split_url(&url);
+            // Like mailto:, not hierarchical.
+            if scheme.is_some() && authority.is_none() && !path.starts_with('/') {
+                return nil;
+            }
+            // Without a trailing slash, as Apple documents.
+            let path = match path.strip_suffix('/') {
+                Some(stripped) if !stripped.is_empty() => stripped,
+                _ => path,
+            };
+            let path = from_rust_string(env, path.to_string());
+            let path = autorelease(env, path);
+            msg![env; path stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding]
         },
     }
 }
@@ -254,11 +315,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)absoluteURL {
-    // FIXME: don't assume URL is already absolute
-    let &NSURLHostObject::OtherURL { .. } = env.objc.borrow(this) else {
-        unimplemented!(); // TODO
+    // Other URLs are stored already resolved against their base.
+    let &NSURLHostObject::FileURL { ns_string, ref working_directory, relative } = env.objc.borrow(this) else {
+        return this;
     };
-    this
+    let working_directory = working_directory.as_str().to_string();
+    let path = to_rust_string(env, ns_string);
+    if relative == nil && path.starts_with('/') {
+        return this;
+    }
+    // A relative path is relative to the working directory it was made in.
+    // One relative to a base URL already holds the whole path.
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{}/{}", working_directory, path.trim_start_matches("./"))
+    };
+    let path = from_rust_string(env, path);
+    let url: id = msg_class![env; NSURL fileURLWithPath:path];
+    release(env, path);
+    url
 }
 
 - (bool)getFileSystemRepresentation:(MutPtr<u8>)buffer
@@ -312,6 +388,9 @@ pub fn file_url_relative_to(env: &mut Environment, relative: &str, base: &str) -
 /// Shortcut for host code: the relative part of a file URL made relative to
 /// a base, if it is one.
 pub fn relative_path(env: &mut Environment, url: id) -> Option<id> {
+    if url == nil {
+        return None;
+    }
     match *env.objc.borrow(url) {
         NSURLHostObject::FileURL { relative, .. } if relative != nil => Some(relative),
         _ => None,
@@ -327,6 +406,22 @@ pub fn to_rust_path(env: &mut Environment, url: id) -> Cow<'static, GuestPath> {
         Cow::Borrowed(path) => Cow::Borrowed(path.as_ref()),
         Cow::Owned(path_buf) => Cow::Owned(path_buf.into()),
     }
+}
+
+/// Like [to_rust_path], but [None] for web URLs: loading one fails, as if
+/// offline, since there's no networking yet.
+pub fn to_rust_path_if_local(env: &mut Environment, url: id) -> Option<Cow<'static, GuestPath>> {
+    let is_file: bool = msg![env; url isFileURL];
+    let scheme: id = msg![env; url scheme];
+    if !is_file && scheme != nil {
+        let url: id = msg![env; url absoluteString];
+        log!(
+            "Can't load {:?}: no network access",
+            to_rust_string(env, url)
+        );
+        return None;
+    }
+    Some(to_rust_path(env, url))
 }
 
 /// Splits a URL into its scheme, authority, path, query and fragment, as in

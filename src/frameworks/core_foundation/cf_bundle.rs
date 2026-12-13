@@ -21,6 +21,8 @@ use crate::Environment;
 
 const kCFBundleVersionKey: &str = "CFBundleVersion";
 const kCFBundleExecutableKey: &str = "CFBundleExecutable";
+const kCFBundleIdentifierKey: &str = "CFBundleIdentifier";
+const kCFBundleNameKey: &str = "CFBundleName";
 
 pub const CONSTANTS: ConstantExports = &[
     (
@@ -30,6 +32,14 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "_kCFBundleExecutableKey",
         HostConstant::NSString(kCFBundleExecutableKey),
+    ),
+    (
+        "_kCFBundleIdentifierKey",
+        HostConstant::NSString(kCFBundleIdentifierKey),
+    ),
+    (
+        "_kCFBundleNameKey",
+        HostConstant::NSString(kCFBundleNameKey),
     ),
 ];
 
@@ -50,6 +60,11 @@ fn CFBundleGetValueForInfoDictionaryKey(
 ) -> CFTypeRef {
     let dict: id = msg![env; bundle infoDictionary];
     msg![env; dict objectForKey:key]
+}
+
+/// Follows the Get rule: not retained for the caller.
+fn CFBundleGetIdentifier(env: &mut Environment, bundle: CFBundleRef) -> CFStringRef {
+    msg![env; bundle bundleIdentifier]
 }
 
 fn CFBundleGetVersionNumber(env: &mut Environment, bundle: CFBundleRef) -> u32 {
@@ -215,6 +230,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFBundleGetMainBundle()),
     export_c_func!(CFBundleGetInfoDictionary(_)),
     export_c_func!(CFBundleGetValueForInfoDictionaryKey(_, _)),
+    export_c_func!(CFBundleGetIdentifier(_)),
     export_c_func!(CFBundleGetVersionNumber(_)),
     export_c_func!(CFBundleCopyBundleURL(_)),
     export_c_func!(CFBundleCopyExecutableURL(_)),

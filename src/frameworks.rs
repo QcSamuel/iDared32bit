@@ -34,6 +34,7 @@ pub mod core_motion;
 pub mod core_telephony;
 pub mod foundation;
 pub mod game_kit;
+pub mod image_io;
 pub mod media_player;
 pub mod message_ui;
 pub mod openal;
@@ -48,6 +49,7 @@ pub struct State {
     avfoundation: avfoundation::State,
     audio_toolbox: audio_toolbox::State,
     core_animation: core_animation::State,
+    core_foundation: core_foundation::State,
     foundation: foundation::State,
     media_player: media_player::State,
     openal: openal::State,

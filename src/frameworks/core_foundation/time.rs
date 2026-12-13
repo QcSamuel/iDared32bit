@@ -6,12 +6,12 @@
 //! Time things including `CFAbsoluteTime`.
 
 use crate::abi::GuestArg;
-use crate::dyld::{export_c_func, FunctionExports};
+use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::core_foundation::{CFOptionFlags, CFTypeRef};
-use crate::frameworks::foundation::NSTimeInterval;
-use crate::libc::time::{time_t, timestamp_to_calendar_date};
+use crate::frameworks::foundation::{NSInteger, NSTimeInterval};
+use crate::libc::time::timestamp_to_calendar_date;
 use crate::mem::SafeRead;
-use crate::objc::nil;
+use crate::objc::{id, msg, msg_class, retain};
 use crate::{impl_GuestRet_for_large_struct, Environment};
 use std::ops::Add;
 use std::time::{Duration, SystemTime};
@@ -108,37 +108,59 @@ fn CFAbsoluteTimeGetCurrent(_env: &mut Environment) -> CFAbsoluteTime {
 
 type CFTimeZoneRef = CFTypeRef;
 
-fn CFTimeZoneCopySystem(_env: &mut Environment) -> CFTimeZoneRef {
-    // TODO: implement (nil seems to correspond to GMT)
-    nil
+/// Toll-free bridged to `NSTimeZone`'s.
+fn CFTimeZoneCopySystem(env: &mut Environment) -> CFTimeZoneRef {
+    let time_zone: id = msg_class![env; NSTimeZone systemTimeZone];
+    retain(env, time_zone)
+}
+
+/// A time zone's offset at an absolute time. A NULL time zone is GMT.
+fn offset_at(env: &mut Environment, tz: CFTimeZoneRef, at: CFAbsoluteTime) -> CFAbsoluteTime {
+    if tz.is_null() {
+        return 0.0;
+    }
+    let date: id = msg_class![env; NSDate dateWithTimeIntervalSinceReferenceDate:at];
+    let offset: NSInteger = msg![env; tz secondsFromGMTForDate:date];
+    offset as CFAbsoluteTime
+}
+/// An absolute time as local time in a time zone, counted the same way.
+fn local_time(env: &mut Environment, tz: CFTimeZoneRef, at: CFAbsoluteTime) -> CFAbsoluteTime {
+    at + offset_at(env, tz, at)
+}
+/// The inverse of [local_time]: the offset is checked again in case the
+/// guess crossed a daylight saving change, as for `mktime()`.
+fn absolute_time(
+    env: &mut Environment,
+    tz: CFTimeZoneRef,
+    local: CFAbsoluteTime,
+) -> CFAbsoluteTime {
+    let guess = local - offset_at(env, tz, local);
+    local - offset_at(env, tz, guess)
 }
 
 pub fn CFAbsoluteTimeGetGregorianDate(
-    _env: &mut Environment,
+    env: &mut Environment,
     at: CFAbsoluteTime,
     tz: CFTimeZoneRef,
 ) -> CFGregorianDate {
-    assert!(tz.is_null());
-    let time64 = apple_epoch()
-        .add(Duration::from_secs_f64(at))
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let time = time64 as time_t;
-    let tm = timestamp_to_calendar_date(time);
+    // Any date, before 2001 or past 2038.
+    let at = local_time(env, tz, at);
+    let whole = at.floor();
+    let tm = timestamp_to_calendar_date(whole as i64 + SECS_FROM_UNIX_TO_APPLE_EPOCHS as i64);
     CFGregorianDate {
         year: 1900 + tm.tm_year,
         month: (tm.tm_mon + 1) as i8,
         day: tm.tm_mday as i8,
         hours: tm.tm_hour as i8,
         minutes: tm.tm_min as i8,
-        seconds: tm.tm_sec.into(),
+        seconds: f64::from(tm.tm_sec) + (at - whole),
     }
 }
 
+/// 1 for Monday to 7 for Sunday. The reference date was a Monday.
 fn CFAbsoluteTimeGetDayOfWeek(env: &mut Environment, at: CFAbsoluteTime, tz: CFTimeZoneRef) -> i32 {
-    assert!(tz.is_null());
-    CFAbsoluteTimeGetGregorianDate(env, at, tz).day.into()
+    let days = (local_time(env, tz, at) / DAY_SECONDS).floor() as i64;
+    days.rem_euclid(7) as i32 + 1
 }
 
 const DAY_SECONDS: f64 = 86400.0;
@@ -174,15 +196,15 @@ fn date_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 fn CFGregorianDateGetAbsoluteTime(
-    _env: &mut Environment,
+    env: &mut Environment,
     date: CFGregorianDate,
     tz: CFTimeZoneRef,
 ) -> CFAbsoluteTime {
-    assert!(tz.is_null());
-    gregorian_date_to_absolute_time(date)
+    let local = gregorian_date_to_absolute_time(date);
+    absolute_time(env, tz, local)
 }
 
-fn gregorian_date_to_absolute_time(date: CFGregorianDate) -> CFAbsoluteTime {
+pub fn gregorian_date_to_absolute_time(date: CFGregorianDate) -> CFAbsoluteTime {
     let CFGregorianDate {
         year,
         month,
@@ -195,14 +217,15 @@ fn gregorian_date_to_absolute_time(date: CFGregorianDate) -> CFAbsoluteTime {
     days as f64 * DAY_SECONDS + f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds
 }
 
+// Worked out in the time zone's local time.
 fn CFAbsoluteTimeAddGregorianUnits(
-    _env: &mut Environment,
+    env: &mut Environment,
     at: CFAbsoluteTime,
     tz: CFTimeZoneRef,
     units: CFGregorianUnits,
 ) -> CFAbsoluteTime {
-    assert!(tz.is_null());
-    add_gregorian_units(at, units)
+    let local = add_gregorian_units(local_time(env, tz, at), units);
+    absolute_time(env, tz, local)
 }
 
 /// Like Apple's: years and months move the date, keeping the time of day and
@@ -230,14 +253,15 @@ const kCFGregorianUnitsHours: CFOptionFlags = 1 << 3;
 const kCFGregorianUnitsMinutes: CFOptionFlags = 1 << 4;
 const kCFGregorianUnitsSeconds: CFOptionFlags = 1 << 5;
 
+// Worked out in the time zone's local time.
 fn CFAbsoluteTimeGetDifferenceAsGregorianUnits(
-    _env: &mut Environment,
+    env: &mut Environment,
     at1: CFAbsoluteTime,
     at2: CFAbsoluteTime,
     tz: CFTimeZoneRef,
     unit_flags: CFOptionFlags,
 ) -> CFGregorianUnits {
-    assert!(tz.is_null());
+    let (at1, at2) = (local_time(env, tz, at1), local_time(env, tz, at2));
     difference_as_gregorian_units(at1, at2, unit_flags)
 }
 
@@ -299,6 +323,16 @@ fn difference_as_gregorian_units(
     }
     units
 }
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_kCFAbsoluteTimeIntervalSince1970",
+    HostConstant::Custom(|env| {
+        env.mem
+            .alloc_and_write(SECS_FROM_UNIX_TO_APPLE_EPOCHS as CFTimeInterval)
+            .cast_void()
+            .cast_const()
+    }),
+)];
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFAbsoluteTimeGetCurrent()),

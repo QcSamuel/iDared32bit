@@ -182,6 +182,19 @@ impl super::ObjC {
         ptr
     }
 
+    /// Like [Self::alloc_object], for a host class whose instances also keep
+    /// some state in guest memory: `instance_size` bytes, `isa` included.
+    pub fn alloc_object_with_size(
+        &mut self,
+        isa: Class,
+        instance_size: GuestUSize,
+        host_object: Box<dyn AnyHostObject>,
+        mem: &mut Mem,
+    ) -> id {
+        let refcount = Some(NonZeroU32::new(1).unwrap());
+        self.alloc_object_inner(isa, instance_size, host_object, mem, refcount)
+    }
+
     /// Allocate a reference-counted (guest) object (like `[NSObject alloc]`)
     /// and associate it with its host object.
     ///
@@ -194,13 +207,23 @@ impl super::ObjC {
         mem: &mut Mem,
     ) -> id {
         let &ClassHostObject { instance_size, .. } = self.borrow(isa);
-        self.alloc_object_inner(
+        let object = self.alloc_object_inner(
             isa,
             instance_size,
             host_object,
             mem,
             Some(NonZeroU32::new(1).unwrap()),
-        )
+        );
+        if let Some(sel) = self.lookup_selector(".cxx_construct") {
+            let mut class = isa;
+            while class != nil && !self.class_has_uninherited_method(class, sel) {
+                class = self.get_superclass(class);
+            }
+            if class != nil {
+                self.cxx_construct_pending.push(object);
+            }
+        }
+        object
     }
 
     /// Allocate a static-lifetime (guest) object (for example, a class) and
@@ -362,6 +385,7 @@ impl super::ObjC {
             refcount,
             ..
         } = self.objects.remove(&object).unwrap();
+        self.cxx_destructed.remove(&object);
 
         if let Some(refcount) = refcount {
             // This is a serious bug if it ever happens in host code.

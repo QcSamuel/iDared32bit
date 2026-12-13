@@ -195,7 +195,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     log_dbg!("[{:?} dealloc]", this);
-    crate::objc::call_cxx_destructors(env, this);
     ns_key_value_observing::forget_object(env, this);
     env.objc.dealloc_object(this, &mut env.mem)
 }
@@ -230,10 +229,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     this == other
 }
 
-// TODO: Instance description and debugDescription.
-// This is not hard to add, but before adding a fallback implementation of it,
-// we should make sure all the Foundation classes' overrides of it are there,
-// to prevent weird behavior.
+// iOS's default: "<ClassName: 0x1234abcd>".
+- (id)description {
+    let class = ObjC::read_isa(this, &env.mem);
+    let name = env.objc.get_class_name(class).to_string();
+    if env.objc.class_is_host(class) {
+        // Our classes should override this, so make it easy to spot.
+        log!("Warning: {} has no -description of its own", name);
+    }
+    let str = from_rust_string(env, format!("<{}: {:#x}>", name, this.to_bits()));
+    autorelease(env, str)
+}
+
+- (id)debugDescription {
+    msg![env; this description]
+}
+
 // TODO: localized description methods also? (not sure if NSObject has them)
 
 // Helper for NSCopying
@@ -394,6 +405,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     // may provide key-specific behavior.
     let sel = env.objc.lookup_selector("setValue:forUndefinedKey:").unwrap();
     () = msg_send(env, (this, sel, value, key));
+}
+
+// The first key's value gets the rest of the path.
+- (())setValue:(id)value
+    forKeyPath:(id)key_path { // NSString*
+    let path = to_rust_string(env, key_path);
+    let Some((first, rest)) = path.split_once('.') else {
+        () = msg![env; this setValue:value forKey:key_path];
+        return;
+    };
+    let first = from_rust_string(env, first.to_string());
+    let object: id = msg![env; this valueForKey:first];
+    release(env, first);
+    let rest = from_rust_string(env, rest.to_string());
+    () = msg![env; object setValue:value forKeyPath:rest];
+    release(env, rest);
 }
 
 - (id)valueForKey:(id)key { // NSString*

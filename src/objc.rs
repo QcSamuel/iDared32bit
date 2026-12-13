@@ -26,6 +26,7 @@ use std::collections::HashMap;
 
 mod arc;
 mod blocks;
+pub use blocks::block_invoke;
 mod classes;
 mod exceptions;
 mod messages;
@@ -35,7 +36,7 @@ mod properties;
 mod selectors;
 mod synchronization;
 
-pub use arc::call_cxx_destructors;
+pub use arc::{call_cxx_constructors, call_cxx_destructors};
 pub use classes::{objc_classes, Class, ClassExports, ClassTemplate};
 pub use exceptions::objc_exception_throw;
 pub use messages::{
@@ -51,17 +52,24 @@ pub use selectors::{selector, SEL};
 
 use crate::mem::MutPtr;
 use classes::{
-    class_copyPropertyList, class_getInstanceMethod, class_getInstanceSize,
-    class_getMethodImplementation, class_getProperty, class_getSuperclass, class_replaceMethod,
-    objc_getClass, property_getAttributes, property_getName, ClassHostObject, FakeClass,
-    UnimplementedClass,
+    class_addMethod, class_copyPropertyList, class_getClassMethod, class_getInstanceMethod,
+    class_getInstanceSize, class_getMethodImplementation, class_getProperty, class_getSuperclass,
+    class_replaceMethod, method_exchangeImplementations, method_getImplementation,
+    method_getTypeEncoding, method_setImplementation, objc_getClass, objc_lookUpClass,
+    property_getAttributes, property_getName, ClassHostObject, FakeClass, UnimplementedClass,
 };
 pub(crate) use messages::objc_msgSend;
-use messages::{objc_msgSendSuper2, objc_msgSend_stret, MsgSendSignature, MsgSendSuperSignature};
+use messages::{
+    objc_msgSendSuper2, objc_msgSendSuper2_stret, objc_msgSend_stret, MsgSendSignature,
+    MsgSendSuperSignature,
+};
 use methods::{method_list_t, method_t};
 use objects::{objc_object, object_getClass, HostObjectEntry};
-use properties::{ivar_list_t, objc_copyStruct, objc_getProperty, objc_setProperty};
-use selectors::{sel_getName, sel_registerName};
+use properties::{
+    ivar_list_t, objc_copyStruct, objc_getProperty, objc_setProperty, objc_setProperty_atomic,
+    objc_setProperty_atomic_copy, objc_setProperty_nonatomic, objc_setProperty_nonatomic_copy,
+};
+use selectors::{sel_getName, sel_getUid, sel_registerName};
 use synchronization::{objc_sync_enter, objc_sync_exit};
 
 /// Typedef for `NSZone *`. This is a [fossil type] found in the signature of
@@ -168,6 +176,14 @@ pub struct ObjC {
     /// Open old-style `@try` frames per thread, innermost last (see
     /// `exceptions`).
     legacy_try_frames: HashMap<crate::ThreadId, Vec<crate::mem::MutVoidPtr>>,
+
+    /// Objects allocated with C++ instance variables still to be constructed
+    /// (see `call_cxx_constructors`).
+    cxx_construct_pending: Vec<id>,
+
+    /// Objects whose C++ instance variables were destroyed, as their
+    /// `dealloc` reached our code (see `call_cxx_destructors`).
+    cxx_destructed: std::collections::HashSet<id>,
 }
 
 impl ObjC {
@@ -185,6 +201,8 @@ impl ObjC {
             next_object_serial: 0,
             ehtype_vtable: None,
             legacy_try_frames: HashMap::new(),
+            cxx_construct_pending: Vec::new(),
+            cxx_destructed: Default::default(),
         }
     }
 }
@@ -219,17 +237,30 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(property_getAttributes(_)),
     export_c_func!(class_getInstanceMethod(_, _)),
     export_c_func!(class_getMethodImplementation(_, _)),
+    export_c_func!(method_getImplementation(_)),
+    export_c_func!(method_getTypeEncoding(_)),
+    export_c_func!(class_addMethod(_, _, _, _)),
+    export_c_func!(class_getClassMethod(_, _)),
+    export_c_func!(method_exchangeImplementations(_, _)),
+    export_c_func!(method_setImplementation(_, _)),
     export_c_func!(class_replaceMethod(_, _, _, _)),
     export_c_func!(objc_msgSend(_, _)),
     export_c_func!(objc_msgSend_stret(_, _, _)),
     export_c_func!(objc_msgSendSuper2(_, _)),
+    export_c_func!(objc_msgSendSuper2_stret(_, _, _)),
     export_c_func!(objc_getClass(_)),
+    export_c_func!(objc_lookUpClass(_)),
     export_c_func!(objc_getProperty(_, _, _, _)),
     export_c_func!(objc_setProperty(_, _, _, _, _, _)),
+    export_c_func!(objc_setProperty_nonatomic(_, _, _, _)),
+    export_c_func!(objc_setProperty_nonatomic_copy(_, _, _, _)),
+    export_c_func!(objc_setProperty_atomic(_, _, _, _)),
+    export_c_func!(objc_setProperty_atomic_copy(_, _, _, _)),
     export_c_func!(objc_copyStruct(_, _, _, _, _)),
     export_c_func!(objc_sync_enter(_)),
     export_c_func!(objc_sync_exit(_)),
     export_c_func!(object_getClass(_)),
     export_c_func!(sel_getName(_)),
     export_c_func!(sel_registerName(_)),
+    export_c_func!(sel_getUid(_)),
 ];

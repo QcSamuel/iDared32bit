@@ -23,7 +23,20 @@ private final class MovieWindow: UIWindow {
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let view = super.hitTest(point, with: event)
-        return passesTouches ? nil : view
+        if passesTouches {
+            // Except our close button.
+            guard let close = Movie.controller?.close, let view,
+                  view.isDescendant(of: close) else {
+                return nil
+            }
+            return view
+        }
+        // In the game's view, only the movie's own controls take touches.
+        if let controller = Movie.controller, controller.embedded != nil {
+            let inside = view?.isDescendant(of: controller.content) ?? false
+            return controller.controls && inside ? view : nil
+        }
+        return view
     }
 }
 
@@ -41,6 +54,17 @@ private final class MovieViewController: UIViewController {
     /// The game's orientations (SDL's view controller's).
     var allowed = UIInterfaceOrientationMask.all
     var controls = true
+    /// Also shown for full-screen movies without controls, so they can be
+    /// skipped, though iPhone OS had no way to.
+    var close: UIButton?
+    /// The game's view's top-left, top-right and bottom-left corners, if
+    /// the movie plays in it instead of full screen.
+    var embedded: (CGPoint, CGPoint, CGPoint)? {
+        didSet {
+            view.backgroundColor = embedded == nil ? .black : .clear
+            view.setNeedsLayout()
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -52,9 +76,6 @@ private final class MovieViewController: UIViewController {
         content.addSubview(player.view)
         player.didMove(toParent: self)
         player.showsPlaybackControls = controls
-        guard controls else {
-            return
-        }
         // AVKit only has its own close button when presented by itself.
         let close = UIButton(type: .close, primaryAction: UIAction { _ in
             idaredMovieStop()
@@ -68,10 +89,38 @@ private final class MovieViewController: UIViewController {
             ),
             close.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
         ])
+        self.close = close
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        close?.isHidden = !controls && embedded != nil
+        if let corners = embedded {
+            let (topLeft, topRight, bottomLeft) = corners
+            let across = CGPoint(
+                x: topRight.x - topLeft.x,
+                y: topRight.y - topLeft.y,
+            )
+            let down = CGPoint(
+                x: bottomLeft.x - topLeft.x,
+                y: bottomLeft.y - topLeft.y,
+            )
+            content.transform = .identity
+            content.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: hypot(across.x, across.y),
+                height: hypot(down.x, down.y),
+            )
+            content.center = CGPoint(
+                x: (topRight.x + bottomLeft.x) / 2,
+                y: (topRight.y + bottomLeft.y) / 2,
+            )
+            content.transform = CGAffineTransform(
+                rotationAngle: atan2(across.y, across.x),
+            )
+            return
+        }
         let current = view.window?.windowScene?.effectiveGeometry
             .interfaceOrientation ?? .unknown
         let turn = orientation == .unknown || current == .unknown
@@ -109,6 +158,7 @@ public func idaredMoviePlay(
     _ controls: Bool,
     _ orientation: Int32,
     _ passesTouches: Bool,
+    _ repeats: Bool,
 ) {
     idaredMovieStop()
     guard let presenter = topViewController() else {
@@ -125,8 +175,13 @@ public func idaredMoviePlay(
         forName: .AVPlayerItemDidPlayToEndTime,
         object: item,
         queue: .main,
-    ) { _ in
-        idaredMovieStop()
+    ) { [weak player = controller.player.player] _ in
+        guard repeats, let player else {
+            idaredMovieStop()
+            return
+        }
+        player.seek(to: .zero)
+        player.play()
     }
     Movie.controller = controller
     let window = presenter.view.window?.windowScene.map {
@@ -182,6 +237,44 @@ public func idaredMovieSeek(_ seconds: Double) {
         toleranceBefore: .zero,
         toleranceAfter: .zero,
     )
+}
+
+@_cdecl("idared_movie_set_paused")
+public func idaredMovieSetPaused(_ paused: Bool) {
+    guard let player = Movie.controller?.player.player else {
+        return
+    }
+    if paused {
+        player.pause()
+    } else {
+        player.play()
+    }
+}
+
+/// Shows the movie in the game's view, given its corners in the window's
+/// points, or hides it while that view isn't on screen.
+@_cdecl("idared_movie_frame")
+public func idaredMovieFrame(
+    _ x0: Double,
+    _ y0: Double,
+    _ x1: Double,
+    _ y1: Double,
+    _ x2: Double,
+    _ y2: Double,
+    _ visible: Bool,
+) {
+    guard let controller = Movie.controller else {
+        return
+    }
+    Movie.window?.isHidden = !visible
+    let corners = (
+        CGPoint(x: x0, y: y0),
+        CGPoint(x: x1, y: y1),
+        CGPoint(x: x2, y: y2),
+    )
+    if visible && controller.embedded.map({ $0 != corners }) ?? true {
+        controller.embedded = corners
+    }
 }
 
 /// SDL's view controller, or whatever it's presenting.

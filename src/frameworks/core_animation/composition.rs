@@ -157,8 +157,14 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     }
 
     if find_fullscreen_eagl_layer(env) != nil {
-        // No composition done, EAGLContext will present directly.
+        // No composition done, EAGLContext will present directly. Animations
+        // still start and finish, so their delegates hear of it.
         log_dbg!("Using CAEAGLLayer fast path, skipping composition");
+        for window in windows {
+            let layer: id = msg![env; window layer];
+            advance_animations(env, &mut animation_state, layer);
+        }
+        animation_state.update_started_and_finished_animations(env);
         return None;
     }
 
@@ -210,7 +216,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         .into_iter()
         .map(|window| {
             let layer: id = msg![env; window layer];
-            // Ensure layer bitmaps are up to date.
+            // Ensure layers are laid out and their bitmaps up to date.
+            layout_layers(env, layer);
             display_layers(env, layer);
             layer
         })
@@ -246,8 +253,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // view. On iOS each GL context/view has its own FBO and they are never
     // shared, so the composited frame must be drawn into this framebuffer for
     // SDL swapBuffers (which presents the current context's view renderbuffer)
-    // to show it. Queried after making the internal context current (which
-    // attaches its view to the window); 0 on desktop GL.
+    // to show it. 0 on desktop GL.
     let default_fb = window.internal_ctx_default_framebuffer();
     let mut gles = window.make_internal_gl_ctx_current();
 
@@ -583,6 +589,36 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     new_recomposite_next
 }
 
+/// Start and finish the animations of the layers in the tree, as
+/// compositing does, without drawing anything.
+fn advance_animations(env: &mut Environment, state: &mut animation::State, layer: id) {
+    let host_obj = env.objc.borrow::<CALayerHostObject>(layer);
+    let animated = !host_obj.animations.is_empty() || !host_obj.anonymous_animations.is_empty();
+    let sublayers = host_obj.sublayers.clone();
+    if animated {
+        state.create_presentation_layer(env, layer);
+    }
+    for sublayer in sublayers {
+        advance_animations(env, state, sublayer);
+    }
+}
+
+/// Call `layoutIfNeeded` on the layers in the tree, parents first, as layout
+/// can resize or add sublayers.
+fn layout_layers(env: &mut Environment, layer: id) {
+    if env.objc.borrow::<CALayerHostObject>(layer).needs_layout {
+        () = msg![env; layer layoutIfNeeded];
+    }
+    let sublayers = env
+        .objc
+        .borrow::<CALayerHostObject>(layer)
+        .sublayers
+        .clone();
+    for sublayer in sublayers {
+        layout_layers(env, sublayer);
+    }
+}
+
 /// Call `displayIfNeeded` on all relevant layers in the tree, so their bitmaps
 /// are up to date before compositing.
 fn display_layers(env: &mut Environment, root_layer: id) {
@@ -732,7 +768,19 @@ unsafe fn composite_layer_recursive(
     }
 
     // Draw background color, if any
-    let have_background = if let Some(background_color) = host_obj.background_color {
+    let pattern = host_obj.background_color.map_or(nil, |c| c.pattern);
+    let have_background = if pattern != nil {
+        let bounds = host_obj.bounds.size;
+        draw_pattern(
+            gles.as_mut(),
+            &mut env.objc,
+            layer,
+            pattern,
+            bounds,
+            opacity,
+        );
+        true
+    } else if let Some(background_color) = host_obj.background_color {
         let misc = env
             .framework_state
             .core_animation
@@ -856,7 +904,9 @@ unsafe fn composite_layer_recursive(
             // No special handling for opacity is needed here: the alpha channel
             // on an image is meaningful and won't be ignored.
             upload_rgba8_pixels(gles.as_mut(), image.pixels(), image.dimensions());
-        } else if let Some(cg_context) = host_obj.cg_context {
+        } else if let (None, Some(cg_context)) = (&host_obj.presented_pixels, host_obj.cg_context) {
+            // A CAEAGLLayer shows its OpenGL ES frame, not what its view's
+            // drawRect: drew.
             // Make sure this is in sync with the code in ca_layer.rs that
             // sets up the context!
             let (width, height, data) = cg_bitmap_context::get_data(&env.objc, cg_context);
@@ -924,7 +974,10 @@ unsafe fn composite_layer_recursive(
 
         // Normal images will have top-to-bottom row order, but OpenGL ES
         // expects bottom-to-top, so flip the UVs in that case.
-        let tex_coords: [f32; 8] = if host_obj.contents != nil {
+        // Drawn pictures are kept top row first too.
+        let top_row_first = host_obj.contents != nil
+            || (host_obj.presented_pixels.is_none() && host_obj.cg_context.is_some());
+        let tex_coords: [f32; 8] = if top_row_first {
             let (v_top, v_bottom) = (top * v_max, bottom * v_max);
             [u0, v_bottom, u0, v_top, u1, v_bottom, u1, v_top]
         } else {
@@ -961,6 +1014,52 @@ unsafe fn composite_layer_recursive(
             0 as *const GLvoid,
         );
     }
+
+    // The border goes over the contents, inside the bounds.
+    let (w, h) = (host_obj.bounds.size.width, host_obj.bounds.size.height);
+    let (r, g, b, a) = host_obj.border_color;
+    if host_obj.border_width > 0.0 && a > 0.0 && w > 0.0 && h > 0.0 {
+        if host_obj.corner_radius > 0.0 {
+            log_dbg!("TODO: rounded border on {:?}, drawn square", layer);
+        }
+        gles.MatrixMode(gles11::MODELVIEW);
+        load_matrix(
+            gles.as_mut(),
+            Matrix::<4>::from(&Matrix::scale_2d(w, h))
+                .multiply(&Matrix::translate_3d(
+                    host_obj.bounds.origin.x,
+                    host_obj.bounds.origin.y,
+                    0.0,
+                ))
+                .multiply(&cumulative_transform),
+        );
+        gles.Color4f(
+            r * a * opacity,
+            g * a * opacity,
+            b * a * opacity,
+            a * opacity,
+        );
+        gles.Enable(gles11::BLEND);
+        gles.BlendFunc(gles11::ONE, gles11::ONE_MINUS_SRC_ALPHA);
+        gles.Disable(gles11::TEXTURE_2D);
+        gles.DisableClientState(gles11::TEXTURE_COORD_ARRAY);
+        gles.EnableClientState(gles11::VERTEX_ARRAY);
+        gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
+        // Four strips, in unit co-ordinates.
+        let bx = (host_obj.border_width / w).min(0.5);
+        let by = (host_obj.border_width / h).min(0.5);
+        let mut vertices: Vec<f32> = Vec::new();
+        for [x0, y0, x1, y1] in [
+            [0.0, 0.0, 1.0, by],
+            [0.0, 1.0 - by, 1.0, 1.0],
+            [0.0, by, bx, 1.0 - by],
+            [1.0 - bx, by, 1.0, 1.0 - by],
+        ] {
+            vertices.extend_from_slice(&[x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]);
+        }
+        gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
+        gles.DrawArrays(gles11::TRIANGLES, 0, (vertices.len() / 2) as _);
+    }
     std::mem::drop(gles);
 
     // avoid holding mutable borrow while recursing
@@ -976,12 +1075,16 @@ unsafe fn composite_layer_recursive(
         let b = env.objc.borrow::<CALayerHostObject>(b).z_position;
         a.total_cmp(&b)
     });
+    let sublayer_transform = match host_obj.sublayer_transform_about_anchor() {
+        Some(t) => <Matrix<4> as From<_>>::from(t).multiply(&cumulative_transform),
+        None => cumulative_transform,
+    };
     for &child_layer in &sublayers {
         composite_layer_recursive(
             env,
             animation_state,
             child_layer,
-            cumulative_transform,
+            sublayer_transform,
             opacity,
             clip,
         )
@@ -1248,6 +1351,71 @@ unsafe fn upload_slice<T: SafeWrite>(
         data.as_ptr() as *const _,
         usage,
     )
+}
+
+/// Draws a pattern background: `image` tiled over the layer from its
+/// top-left, at the image's size. The layer's corner radius isn't applied.
+unsafe fn draw_pattern(
+    gles: &mut dyn GLES,
+    objc: &mut ObjC,
+    layer: id,
+    image: id,
+    bounds: CGSize,
+    opacity: f32,
+) {
+    let (w, h) = cg_image::borrow_image(objc, image).dimensions();
+    let cached = objc.borrow::<CALayerHostObject>(layer).pattern_texture;
+    gles.Enable(gles11::TEXTURE_2D);
+    match cached {
+        Some((cached_image, texture)) if cached_image == image => {
+            gles.BindTexture(gles11::TEXTURE_2D, texture);
+        }
+        _ => {
+            if let Some((_, old)) = cached {
+                gles.DeleteTextures(1, &old);
+            }
+            let mut texture = 0;
+            gles.GenTextures(1, &mut texture);
+            gles.BindTexture(gles11::TEXTURE_2D, texture);
+            let pixels = cg_image::borrow_image(objc, image).pixels();
+            upload_rgba8_pixels(gles, pixels, (w, h));
+            objc.borrow_mut::<CALayerHostObject>(layer).pattern_texture = Some((image, texture));
+        }
+    }
+    if w == 0 || h == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return;
+    }
+    let (pw, ph) = to_pot_texture_dim(w, h);
+    let (u_max, v_max) = (w as f32 / pw as f32, h as f32 / ph as f32);
+
+    // In the layer's unit square, with y going down, as the image's rows.
+    let (tile_w, tile_h) = (w as f32 / bounds.width, h as f32 / bounds.height);
+    let mut vertices = Vec::new();
+    let mut tex_coords = Vec::new();
+    let mut y0 = 0.0;
+    while y0 < 1.0 {
+        let y1 = (y0 + tile_h).min(1.0);
+        let v = (y1 - y0) / tile_h * v_max;
+        let mut x0 = 0.0;
+        while x0 < 1.0 {
+            let x1 = (x0 + tile_w).min(1.0);
+            let u = (x1 - x0) / tile_w * u_max;
+            vertices.extend([x0, y0, x1, y0, x0, y1, x0, y1, x1, y0, x1, y1]);
+            tex_coords.extend([0.0, 0.0, u, 0.0, 0.0, v, 0.0, v, u, 0.0, u, v]);
+            x0 = x1;
+        }
+        y0 = y1;
+    }
+
+    gles.Color4f(opacity, opacity, opacity, opacity);
+    gles.Enable(gles11::BLEND);
+    gles.BlendFunc(gles11::ONE, gles11::ONE_MINUS_SRC_ALPHA);
+    gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
+    gles.EnableClientState(gles11::VERTEX_ARRAY);
+    gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
+    gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
+    gles.TexCoordPointer(2, gles11::FLOAT, 0, tex_coords.as_ptr() as *const GLvoid);
+    gles.DrawArrays(gles11::TRIANGLES, 0, (vertices.len() / 2) as _);
 }
 
 unsafe fn upload_rgba8_pixels(gles: &mut dyn GLES, pixels: &[u8], dimensions: (u32, u32)) {

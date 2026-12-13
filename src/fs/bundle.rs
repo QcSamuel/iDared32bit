@@ -6,7 +6,7 @@
 //! IPA file format support, allowing it to be used as part of the guest
 //! filesystem.
 use crate::fs::{FsNode, GuestPath};
-use crate::libc::time::{calendar_date_to_timestamp, time_t, tm};
+use crate::libc::time::{calendar_date_to_timestamp, local_to_timestamp, tm};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -263,11 +263,12 @@ impl IpaFileRef {
                 modified.minute(),
                 modified.second(),
             );
-            let timestamp = calendar_date_to_timestamp(tm);
+            // Zip files have local times, without a zone.
+            let timestamp = local_to_timestamp(calendar_date_to_timestamp(tm));
             metadata_map.insert(
                 self.index,
                 ArchivedFileMetadata {
-                    last_modified: timestamp.into(),
+                    last_modified: timestamp,
                     size: file.size(),
                 },
             );
@@ -281,7 +282,7 @@ impl IpaFileRef {
         }
     }
 
-    pub fn get_last_modified(&self) -> time_t {
+    pub fn get_last_modified(&self) -> i64 {
         if !self.metadata_map.borrow().contains_key(&self.index) {
             // This will force metadata loading
             // TODO: get metadata without reading the file
@@ -292,8 +293,6 @@ impl IpaFileRef {
             .get(&self.index)
             .unwrap()
             .last_modified
-            .try_into()
-            .unwrap()
     }
     pub fn get_size(&self) -> u64 {
         if !self.metadata_map.borrow().contains_key(&self.index) {

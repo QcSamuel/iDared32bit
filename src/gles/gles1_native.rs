@@ -14,6 +14,8 @@
 
 use super::gles11_raw as gles11;
 use super::gles11_raw::types::*;
+use super::gles20_raw as gles20;
+use super::gles30_raw as gles30;
 use super::gles_generic::GLES;
 use super::util::{try_decode_pvrtc, PalettedTextureFormat};
 use super::GLESContext;
@@ -21,9 +23,45 @@ use crate::window::{GLContext, GLVersion, Window};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 
+mod multisample;
+
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    /// An OpenGL ES 2.0 context (see [Self::new_es2]).
+    es2: bool,
+}
+impl GLES1NativeContext {
+    /// A native OpenGL ES 2.0 context instead. ES 1.1's framebuffer object
+    /// functions go to ES 2.0's core ones, which take the same values.
+    pub fn new_es2(window: &mut Window) -> Result<Self, String> {
+        Ok(Self {
+            gl_ctx: window.create_gl_context(GLVersion::GLES20)?,
+            is_loaded: false,
+            es2: true,
+        })
+    }
+}
+/// Loads the bindings for a context, ES 2.0 and 3.0 ones too for an ES 2.0
+/// one.
+fn load(es2: bool, loader: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void) {
+    if !es2 {
+        gles11::load_with(loader);
+        return;
+    }
+    gles20::load_with(&mut *loader);
+    // Some drivers give pointers even for functions they lack.
+    let apple = unsafe { multisample::driver_has_extension() };
+    gles11::load_with(|s| {
+        // glFramebuffer*, glRenderbuffer*, glGenerateMipmap, glBlendEquation
+        let core = s.contains("buffer") || s.contains("Mipmap") || s.contains("BlendEquation");
+        match s.strip_suffix("OES") {
+            _ if !apple && s.contains("Multisample") && s.ends_with("APPLE") => std::ptr::null(),
+            Some(name) if core => loader(name),
+            _ => loader(s),
+        }
+    });
+    gles30::load_with(loader);
 }
 impl GLESContext for GLES1NativeContext {
     fn description() -> &'static str {
@@ -34,6 +72,7 @@ impl GLESContext for GLES1NativeContext {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
             is_loaded: false,
+            es2: false,
         })
     }
 
@@ -50,7 +89,7 @@ impl GLESContext for GLES1NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        load(self.es2, &mut |s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         Box::new(GLES1Native {
             _gl_lifetime: PhantomData,
@@ -69,7 +108,7 @@ impl GLESContext for GLES1NativeContext {
         }
 
         make_current_fn(&self.gl_ctx);
-        gles11::load_with(loader_fn);
+        load(self.es2, loader_fn);
         self.is_loaded = true;
         Box::new(GLES1Native {
             _gl_lifetime: PhantomData,
@@ -393,6 +432,40 @@ impl GLES for GLES1Native<'_> {
         gles11::VertexPointer(size, type_, stride, pointer)
     }
 
+    // OES_matrix_palette
+    unsafe fn CurrentPaletteMatrixOES(&mut self, index: GLuint) {
+        gles11::CurrentPaletteMatrixOES(index)
+    }
+    unsafe fn LoadPaletteFromModelViewMatrixOES(&mut self) {
+        gles11::LoadPaletteFromModelViewMatrixOES()
+    }
+    unsafe fn MatrixIndexPointerOES(
+        &mut self,
+        size: GLint,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    ) {
+        gles11::MatrixIndexPointerOES(size, type_, stride, pointer)
+    }
+    unsafe fn WeightPointerOES(
+        &mut self,
+        size: GLint,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    ) {
+        gles11::WeightPointerOES(size, type_, stride, pointer)
+    }
+    unsafe fn PointSizePointerOES(
+        &mut self,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    ) {
+        gles11::PointSizePointerOES(type_, stride, pointer)
+    }
+
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei) {
         gles11::DrawArrays(mode, first, count)
@@ -487,6 +560,12 @@ impl GLES for GLES1Native<'_> {
     }
     unsafe fn TexParameterxv(&mut self, target: GLenum, pname: GLenum, params: *const GLfixed) {
         gles11::TexParameterxv(target, pname, params)
+    }
+    unsafe fn GetTexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
+        gles11::GetTexParameteriv(target, pname, params)
+    }
+    unsafe fn GetTexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfloat) {
+        gles11::GetTexParameterfv(target, pname, params)
     }
     unsafe fn TexImage2D(
         &mut self,
@@ -587,10 +666,14 @@ impl GLES for GLES1Native<'_> {
 
         // OES_compressed_paletted_texture is in the common profile of OpenGL ES
         // 1.1, so we can reasonably assume it's supported.
+        // Other formats go to the host as they are: an iPhone's GPU rejects
+        // them (e.g. AMD's ATC) with GL_INVALID_ENUM, and games fall back.
         if !native_pvrtc && PalettedTextureFormat::get_info(internalformat).is_none() {
-            unimplemented!("CompressedTexImage2D internalformat: {:#x}", internalformat);
+            log!(
+                "CompressedTexImage2D internalformat {:#x} isn't an iPhone one",
+                internalformat,
+            );
         }
-        log_dbg!("Directly supported texture format: {:#x}", internalformat);
         gles11::CompressedTexImage2D(
             target,
             level,
@@ -601,6 +684,22 @@ impl GLES for GLES1Native<'_> {
             image_size,
             data.as_ptr() as *const _,
         );
+    }
+    unsafe fn CompressedTexSubImage2D(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        image_size: GLsizei,
+        data: *const GLvoid,
+    ) {
+        gles11::CompressedTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, image_size, data,
+        )
     }
     unsafe fn CopyTexImage2D(
         &mut self,
@@ -845,6 +944,19 @@ impl GLES for GLES1Native<'_> {
     unsafe fn GenerateMipmapOES(&mut self, target: GLenum) {
         gles11::GenerateMipmapOES(target)
     }
+    unsafe fn RenderbufferStorageMultisampleAPPLE(
+        &mut self,
+        target: GLenum,
+        samples: GLsizei,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+    ) {
+        multisample::renderbuffer_storage(target, samples, internalformat, width, height)
+    }
+    unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
+        multisample::resolve()
+    }
     unsafe fn GetBufferParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
         gles11::GetBufferParameteriv(target, pname, params)
     }
@@ -853,5 +965,20 @@ impl GLES for GLES1Native<'_> {
     }
     unsafe fn UnmapBufferOES(&mut self, target: GLenum) -> GLboolean {
         gles11::UnmapBufferOES(target)
+    }
+
+    super::gles_generic::es2_passthrough!(gles20);
+    unsafe fn ShaderSource(&mut self, shader: GLuint, source: &str) {
+        let len = source.len() as GLint;
+        gles20::ShaderSource(shader, 1, &(source.as_ptr() as *const _), &len)
+    }
+    unsafe fn GetShaderSource(&mut self, shader: GLuint) -> String {
+        let mut size = 0;
+        gles20::GetShaderiv(shader, gles20::SHADER_SOURCE_LENGTH, &mut size);
+        let mut buf = vec![0u8; size.max(1) as usize];
+        let mut len = 0;
+        gles20::GetShaderSource(shader, size.max(1), &mut len, buf.as_mut_ptr() as *mut _);
+        buf.truncate(len.max(0) as usize);
+        String::from_utf8_lossy(&buf).into_owned()
     }
 }

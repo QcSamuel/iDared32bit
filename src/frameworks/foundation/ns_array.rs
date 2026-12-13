@@ -19,10 +19,10 @@ use crate::frameworks::foundation::ns_keyed_archiver::{
 };
 use crate::fs::GuestPath;
 use crate::libc::stdlib::qsort::qsort_generic;
-use crate::mem::{ConstPtr, MutPtr, MutVoidPtr, Ptr};
+use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::{
-    autorelease, id, msg, msg_class, msg_send, nil, objc_classes, release, retain, Class,
-    ClassExports, HostObject, NSZonePtr, TrivialHostObject, SEL,
+    autorelease, block_invoke, id, msg, msg_class, msg_send, nil, objc_classes, release, retain,
+    Class, ClassExports, HostObject, NSZonePtr, TrivialHostObject, SEL,
 };
 use crate::Environment;
 
@@ -40,6 +40,21 @@ pub(super) struct ArrayHostObject {
     pub(super) array: Vec<id>,
 }
 impl HostObject for ArrayHostObject {}
+
+/// `objectAtIndex:`, raising NSRangeException past the end, as iOS does.
+fn object_at_index(env: &mut Environment, this: id, index: NSUInteger) -> id {
+    let array = &env.objc.borrow::<ArrayHostObject>(this).array;
+    if let Some(&object) = array.get(index as usize) {
+        return object;
+    }
+    let reason = format!(
+        "*** -[NSCFArray objectAtIndex:]: index ({}) beyond bounds ({})",
+        index,
+        array.len(),
+    );
+    super::ns_exception::raise(env, "NSRangeException", reason);
+    nil
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -157,7 +172,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if url == nil {
         return nil;
     }
-    let path = ns_url::to_rust_path(env, url);
+    let Some(path) = ns_url::to_rust_path_if_local(env, url) else {
+        return nil;
+    };
     deserialize_plist_from_file(env, &path, /* array_expected: */ true)
 }
 
@@ -205,6 +222,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     let mut objects = objects_via_primitives(env, this);
     objects.reverse();
     object_enumerator_inner_helper(env, this, objects)
+}
+- (())enumerateObjectsUsingBlock:(ConstVoidPtr)block {
+    // void (^)(id obj, NSUInteger idx, BOOL *stop)
+    let invoke = block_invoke(env, block);
+    let stop: MutPtr<bool> = env.mem.alloc_and_write(false);
+    let count: NSUInteger = msg![env; this count];
+    for idx in 0..count {
+        let object: id = msg![env; this objectAtIndex:idx];
+        () = invoke.call_from_host(env, (block, object, idx, stop));
+        if env.mem.read(stop) {
+            break;
+        }
+    }
+    env.mem.free(stop.cast());
 }
 
 // NSFastEnumeration implementation
@@ -260,6 +291,29 @@ pub const CLASSES: ClassExports = objc_classes! {
     let res_imm = msg![env; res copy];
     release(env, res);
     autorelease(env, res_imm)
+}
+
+- (id)filteredArrayUsingPredicate:(id)predicate { // NSPredicate*
+    let mut matches = Vec::new();
+    for object in objects_via_primitives(env, this) {
+        if msg![env; predicate evaluateWithObject:object] {
+            matches.push(retain(env, object));
+        }
+    }
+    let new = from_vec(env, matches);
+    autorelease(env, new)
+}
+
+- (id)sortedArrayUsingSelector:(SEL)comparator {
+    let new = msg![env; this mutableCopy];
+    () = msg![env; new sortUsingSelector:comparator];
+    autorelease(env, new)
+}
+
+- (id)sortedArrayUsingDescriptors:(id)descriptors { // NSArray<NSSortDescriptor*>*
+    let new = msg![env; this mutableCopy];
+    () = msg![env; new sortUsingDescriptors:descriptors];
+    autorelease(env, new)
 }
 
 - (id)sortedArrayUsingFunction:(GuestFunction)comparator
@@ -381,7 +435,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if url == nil {
         return nil;
     }
-    let path = ns_url::to_rust_path(env, url);
+    let Some(path) = ns_url::to_rust_path_if_local(env, url) else {
+        return nil;
+    };
     let tmp = deserialize_plist_from_file(env, &path, /* array_expected: */ true);
     if tmp == nil {
         return nil;
@@ -492,8 +548,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap()
 }
 - (id)objectAtIndex:(NSUInteger)index {
-    // TODO: throw real exception rather than panic if out-of-bounds?
-    env.objc.borrow::<ArrayHostObject>(this).array[index as usize]
+    object_at_index(env, this, index)
 }
 
 - (id)description {
@@ -510,18 +565,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let res = from_vec(env, tmp);
     autorelease(env, res)
-}
-
-- (id)sortedArrayUsingSelector:(SEL)comparator {
-    let new = msg![env; this mutableCopy];
-    () = msg![env; new sortUsingSelector:comparator];
-    autorelease(env, new)
-}
-
-- (id)sortedArrayUsingDescriptors:(id)descriptors { // NSArray<NSSortDescriptor*>*
-    let new = msg![env; this mutableCopy];
-    () = msg![env; new sortUsingDescriptors:descriptors];
-    autorelease(env, new)
 }
 
 @end
@@ -731,8 +774,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap()
 }
 - (id)objectAtIndex:(NSUInteger)index {
-    // TODO: throw real exception rather than panic if out-of-bounds?
-    env.objc.borrow::<ArrayHostObject>(this).array[index as usize]
+    object_at_index(env, this, index)
 }
 
 - (id)description {
@@ -763,7 +805,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
     // TODO: runtime here is O(n^2), it could be O(n) instead
-    for i in to_remove {
+    // Last first, so removals don't move the indices still to remove.
+    for i in to_remove.into_iter().rev() {
         () = msg![env; this removeObjectAtIndex:i];
     }
 }

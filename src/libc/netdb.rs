@@ -5,7 +5,7 @@
  */
 //! `netdb.h`
 
-use crate::dyld::FunctionExports;
+use crate::dyld::{ConstantExports, FunctionExports, HostConstant};
 use crate::export_c_func;
 use crate::libc::sys::socket::{sockaddr, AF_INET, SOCK_DGRAM, SOCK_STREAM};
 use crate::mem::{guest_size_of, ConstPtr, MutPtr, Ptr, SafeRead};
@@ -18,6 +18,8 @@ pub const IPPROTO_UDP: i32 = 17;
 
 const EAI_FAIL: i32 = 4;
 
+const HOST_NOT_FOUND: i32 = 1;
+
 #[allow(non_camel_case_types)]
 pub type socklen_t = u32;
 
@@ -26,6 +28,14 @@ pub struct State {
     /// Static storage for `gethostbyname`'s result, which the next call may
     /// overwrite: the [hostent] and what it points to.
     hostent_tmp: Option<MutPtr<u8>>,
+    /// The guest's `h_errno`, once the app has linked it.
+    h_errno: Option<MutPtr<i32>>,
+}
+
+fn set_h_errno(env: &mut Environment, value: i32) {
+    if let Some(ptr) = env.libc_state.netdb.h_errno {
+        env.mem.write(ptr, value);
+    }
 }
 
 #[repr(C, packed)]
@@ -61,7 +71,8 @@ fn getaddrinfo(
     hints: ConstPtr<addrinfo>,
     res: MutPtr<MutPtr<addrinfo>>,
 ) -> i32 {
-    if !env.options.network_access {
+    // Local addresses (no node) need no network.
+    if !node_name.is_null() && !env.options.network_access {
         log_dbg!(
             "Network access is disabled, getaddrinfo({:?}, {:?}, {:?}, {:?}) -> EAI_FAIL",
             node_name,
@@ -76,7 +87,7 @@ fn getaddrinfo(
 
     let hint = env.mem.read(hints);
     let ai_flags = hint.ai_flags;
-    assert_eq!(ai_flags, AI_PASSIVE);
+    assert!(ai_flags == AI_PASSIVE || ai_flags == 0);
     let ai_family = hint.ai_family;
     assert_eq!(ai_family, AF_INET);
     assert!(hint.ai_socktype == SOCK_STREAM || hint.ai_socktype == SOCK_DGRAM);
@@ -92,7 +103,13 @@ fn getaddrinfo(
     let mut addr_info = hint;
     let port: u16 = env.mem.cstr_at_utf8(serv_name).unwrap().parse().unwrap();
     log_dbg!("getaddrinfo: port {}", port);
-    let addr = sockaddr::from_ipv4_parts([0; 4], port);
+    // Any address to bind to, else the loopback one to connect to.
+    let ip = if ai_flags == AI_PASSIVE {
+        [0; 4]
+    } else {
+        [127, 0, 0, 1]
+    };
+    let addr = sockaddr::from_ipv4_parts(ip, port);
 
     let tmp_addr = env.mem.alloc_and_write(addr);
     addr_info.ai_addr = tmp_addr;
@@ -115,13 +132,23 @@ fn freeaddrinfo(env: &mut Environment, addrinfo: MutPtr<addrinfo>) {
 
 fn gethostbyname(env: &mut Environment, name: ConstPtr<u8>) -> MutPtr<hostent> {
     let name_str = env.mem.cstr_at_utf8(name).unwrap();
-    // A numeric address needs no lookup, so it works even in airplane mode.
-    let Ok(ip) = name_str.parse::<std::net::Ipv4Addr>() else {
+    // A numeric address needs no lookup, so it works even in airplane mode,
+    // as does localhost (from /etc/hosts).
+    let ip = if name_str == "localhost" {
+        Ok(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        name_str.parse::<std::net::Ipv4Addr>()
+    };
+    let Ok(ip) = ip else {
         log!("TODO: gethostbyname({:?} \"{}\") => NULL", name, name_str);
-        // TODO: set h_errno
+        set_h_errno(env, HOST_NOT_FOUND);
         return Ptr::null();
     };
-    let name_str = ip.to_string();
+    let name_str = if name_str == "localhost" {
+        name_str.to_string()
+    } else {
+        ip.to_string()
+    };
 
     // The hostent, then: aliases (just NULL), addresses (one, then NULL),
     // the address, and the name (at most 16 bytes).
@@ -154,11 +181,20 @@ fn gethostbyname(env: &mut Environment, name: ConstPtr<u8>) -> MutPtr<hostent> {
     entry_ptr
 }
 
-fn gethostent(_env: &mut Environment) -> MutPtr<hostent> {
+fn gethostent(env: &mut Environment) -> MutPtr<hostent> {
     log!("TODO: gethostent() => NULL");
-    // TODO: set h_errno
+    set_h_errno(env, HOST_NOT_FOUND);
     Ptr::null()
 }
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_h_errno",
+    HostConstant::Custom(|env| {
+        let ptr = env.mem.alloc_and_write(0i32);
+        env.libc_state.netdb.h_errno = Some(ptr);
+        ptr.cast().cast_const()
+    }),
+)];
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(getaddrinfo(_, _, _, _)),

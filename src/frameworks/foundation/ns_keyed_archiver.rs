@@ -18,7 +18,7 @@ use plist::{to_writer_binary, Dictionary, Uid, Value};
 
 use crate::frameworks::foundation::ns_keyed_unarchiver::NSKeyedArchiveRootObjectKey;
 use crate::frameworks::foundation::ns_string::{get_static_str, to_rust_string};
-use crate::frameworks::foundation::NSUInteger;
+use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::mem::{ConstPtr, GuestUSize};
 use crate::objc::{
     id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
@@ -88,10 +88,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())encodeInt:(i32)val
          forKey:(id)key {
-    let key = normalize_key(env, key);
-    let scope = get_value_to_encode_for_current_key(env, this);
-    assert!(!scope.contains_key(&key));
-    scope.insert(key, Value::Integer(val.into()));
+    encode_scalar(env, this, key, Value::Integer(val.into()));
+}
+- (())encodeInt32:(i32)val
+           forKey:(id)key {
+    encode_scalar(env, this, key, Value::Integer(val.into()));
+}
+- (())encodeInt64:(i64)val
+           forKey:(id)key {
+    encode_scalar(env, this, key, Value::Integer(val.into()));
+}
+- (())encodeInteger:(NSInteger)val
+             forKey:(id)key {
+    encode_scalar(env, this, key, Value::Integer(val.into()));
+}
+- (())encodeBool:(bool)val
+          forKey:(id)key {
+    encode_scalar(env, this, key, Value::Boolean(val));
+}
+- (())encodeFloat:(f32)val
+           forKey:(id)key {
+    encode_scalar(env, this, key, Value::Real(val.into()));
+}
+- (())encodeDouble:(f64)val
+            forKey:(id)key {
+    encode_scalar(env, this, key, Value::Real(val));
 }
 
 - (())encodeBytes:(ConstPtr<u8>)bytes
@@ -133,6 +154,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+fn encode_scalar(env: &mut Environment, archiver: id, key: id, value: Value) {
+    let key = normalize_key(env, key);
+    let scope = get_value_to_encode_for_current_key(env, archiver);
+    assert!(!scope.contains_key(&key));
+    scope.insert(key, value);
+}
 
 fn normalize_key(env: &mut Environment, key: id) -> String {
     assert_ne!(key, nil);
@@ -241,9 +269,12 @@ pub fn encode_object(env: &mut Environment, archiver: id, object: id) -> Uid {
                 .current_key
                 .replace(new_uid);
             let class: id = msg![env; object class];
-            // TODO: it seems that NSString class itself is _not_ encoded??
+            // Strings and data are written as plain values, with no class.
             let str_class = env.objc.get_known_class("NSString", &mut env.mem);
-            if !env.objc.class_is_subclass_of(class, str_class) {
+            let data_class = env.objc.get_known_class("NSData", &mut env.mem);
+            if !env.objc.class_is_subclass_of(class, str_class)
+                && !env.objc.class_is_subclass_of(class, data_class)
+            {
                 encode_object_for_key(env, archiver, class, "$class".into());
             }
             () = msg![env; object encodeWithCoder:archiver];

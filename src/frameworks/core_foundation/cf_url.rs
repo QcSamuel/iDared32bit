@@ -23,7 +23,7 @@ use crate::frameworks::foundation::ns_string::{
 };
 use crate::frameworks::foundation::{ns_url, NSUInteger};
 use crate::mem::{ConstPtr, MutPtr, Ptr};
-use crate::objc::{id, msg, msg_class, nil, release};
+use crate::objc::{id, msg, msg_class, nil, release, retain};
 use crate::Environment;
 use std::fmt::Write;
 
@@ -99,7 +99,7 @@ fn CFURLCreateWithBytes(
     base_url: CFURLRef,
 ) -> CFURLRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert_eq!(encoding, kCFStringEncodingASCII); // TODO
+    assert!([kCFStringEncodingASCII, kCFStringEncodingUTF8].contains(&encoding)); // TODO
     assert!(base_url.is_null()); // TODO
 
     // TODO: interpret percent escape sequences using encoding as well
@@ -115,12 +115,47 @@ fn CFURLCreateWithBytes(
                                              length:length
                                            encoding:encoding];
 
-    assert!(!to_rust_string(env, string).contains("://")); // TODO
-
-    // Assume file URL case here
+    // A full URL, else (as before) taken to be a file path.
     let url: id = msg_class![env; NSURL alloc];
-    let res = msg![env; url initFileURLWithPath:string];
+    let res = if to_rust_string(env, string).contains("://") {
+        msg![env; url initWithString:string]
+    } else {
+        msg![env; url initFileURLWithPath:string]
+    };
     release(env, string);
+    res
+}
+
+fn CFURLCreateAbsoluteURLWithBytes(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    url_bytes: ConstPtr<u8>,
+    length: CFIndex,
+    encoding: CFStringEncoding,
+    base_url: CFURLRef,
+    _use_compatibility_mode: bool, // only matters for odd URLs
+) -> CFURLRef {
+    let url = if base_url.is_null() {
+        CFURLCreateWithBytes(env, allocator, url_bytes, length, encoding, base_url)
+    } else {
+        assert!([kCFStringEncodingASCII, kCFStringEncodingUTF8].contains(&encoding)); // TODO
+        let encoding = CFStringConvertEncodingToNSStringEncoding(env, encoding);
+        let length: NSUInteger = length.try_into().unwrap();
+        let string: id = msg_class![env; NSString alloc];
+        let string: id = msg![env; string initWithBytes:url_bytes
+                                                 length:length
+                                               encoding:encoding];
+        let url: id = msg_class![env; NSURL alloc];
+        let url: id = msg![env; url initWithString:string relativeToURL:base_url];
+        release(env, string);
+        url
+    };
+    if url == nil {
+        return nil;
+    }
+    let res: id = msg![env; url absoluteURL];
+    retain(env, res);
+    release(env, url);
     res
 }
 
@@ -147,6 +182,11 @@ fn CFURLCreateWithString(
     assert!(base_url.is_null()); // TODO
     let url: id = msg_class![env; NSURL alloc];
     msg![env; url initWithString:url_string]
+}
+
+fn CFURLCopyAbsoluteURL(env: &mut Environment, url: CFURLRef) -> CFURLRef {
+    let absolute: CFURLRef = msg![env; url absoluteURL];
+    retain(env, absolute)
 }
 
 pub fn CFURLCopyPathExtension(env: &mut Environment, url: CFURLRef) -> CFStringRef {
@@ -321,8 +361,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFURLGetFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreateWithBytes(_, _, _, _, _)),
+    export_c_func!(CFURLCreateAbsoluteURLWithBytes(_, _, _, _, _, _)),
     export_c_func!(CFURLCreateWithFileSystemPath(_, _, _, _)),
     export_c_func!(CFURLCreateWithString(_, _, _)),
+    export_c_func!(CFURLCopyAbsoluteURL(_)),
     export_c_func!(CFURLCopyPathExtension(_)),
     export_c_func!(CFURLCopyFileSystemPath(_, _)),
     export_c_func!(CFURLCreateCopyAppendingPathComponent(_, _, _, _)),

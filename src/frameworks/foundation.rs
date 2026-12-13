@@ -44,14 +44,17 @@ pub mod ns_locale;
 pub mod ns_lock;
 pub mod ns_log;
 pub mod ns_method_signature;
+pub mod ns_net_service;
 pub mod ns_notification;
 pub mod ns_notification_center;
 pub mod ns_null;
+pub mod ns_number_formatter;
 pub mod ns_objc_runtime;
 pub mod ns_object;
 pub mod ns_operation;
 pub mod ns_operation_queue;
 pub mod ns_port;
+pub mod ns_predicate;
 pub mod ns_process_info;
 pub mod ns_property_list_serialization;
 pub mod ns_run_loop;
@@ -104,11 +107,13 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ns_notification::CLASSES,
         ns_notification_center::CLASSES,
         ns_null::CLASSES,
+        ns_number_formatter::CLASSES,
         ns_method_signature::CLASSES,
         ns_object::CLASSES,
         ns_operation::CLASSES,
         ns_operation_queue::CLASSES,
         ns_port::CLASSES,
+        ns_predicate::CLASSES,
         ns_process_info::CLASSES,
         ns_property_list_serialization::CLASSES,
         ns_run_loop::CLASSES,
@@ -123,6 +128,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ns_url::CLASSES,
         ns_url_cache::CLASSES,
         ns_url_connection::CLASSES,
+        ns_net_service::CLASSES,
         ns_url_request::CLASSES,
         ns_user_defaults::CLASSES,
         ns_value::CLASSES,
@@ -139,6 +145,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ns_object::CONSTANTS,
         ns_run_loop::CONSTANTS,
         ns_url_connection::CONSTANTS,
+        ns_net_service::CONSTANTS,
     ],
     function_exports: &[
         FUNCTIONS,

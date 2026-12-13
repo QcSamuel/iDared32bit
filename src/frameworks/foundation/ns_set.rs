@@ -75,6 +75,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, this)
 }
 
+// NSMutableCopying implementation
+- (id)mutableCopyWithZone:(NSZonePtr)_zone {
+    let objects: id = msg![env; this allObjects];
+    let new: id = msg_class![env; NSMutableSet alloc];
+    msg![env; new initWithArray:objects]
+}
+
 // These work through objectEnumerator, for subclasses from the game.
 // Our private subclasses have faster versions.
 - (id)allObjects {
@@ -168,7 +175,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // NSCopying implementation
 - (id)copyWithZone:(NSZonePtr)_zone {
-    todo!(); // TODO: this should produce an immutable copy
+    let objects: id = msg![env; this allObjects];
+    let new: id = msg_class![env; NSSet alloc];
+    msg![env; new initWithArray:objects]
 }
 
 @end
@@ -354,6 +363,17 @@ pub const CLASSES: ClassExports = objc_classes! {
             break;
         }
         () = msg![env; this addObject:next];
+    }
+}
+
+- (())minusSet:(id)other { // NSSet *
+    let enumerator: id = msg![env; other objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
+        () = msg![env; this removeObject:next];
     }
 }
 

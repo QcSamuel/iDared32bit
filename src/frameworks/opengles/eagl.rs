@@ -5,7 +5,7 @@
  */
 //! EAGL.
 
-use crate::dyld::{ConstantExports, HostConstant};
+use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::core_animation::ca_eagl_layer::{
     find_fullscreen_eagl_layer, get_pixels_vec_for_presenting, present_pixels,
 };
@@ -16,7 +16,7 @@ use crate::gles::gles11_raw as gles11; // constants only
 use crate::gles::gles11_raw::types::*;
 use crate::gles::present::{present_frame, FpsCounter, TextureCoordinates};
 use crate::gles::util::to_pot_texture_dim;
-use crate::gles::{create_gles1_ctx, gles1_on_gl2, GLESContext, GLES};
+use crate::gles::{create_gles1_ctx, create_gles2_ctx, gles1_on_gl2, GLESContext, GLES};
 use crate::mem::MutPtr;
 use crate::objc::{id, msg, nil, objc_classes, release, retain, ClassExports, HostObject};
 use crate::options::Options;
@@ -59,14 +59,35 @@ pub const CONSTANTS: ConstantExports = &[
 /// of it.
 pub static GLES2_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// An OpenGL ES 2.0 context was made (`--allow-opengl-es-2`). Its frames
+/// always go through composition, as the fast path draws with ES 1.1.
+pub static GLES2_IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn allowed_api(env: &Environment, api: EAGLRenderingAPI) -> bool {
+    api == kEAGLRenderingAPIOpenGLES1
+        || (api == kEAGLRenderingAPIOpenGLES2 && env.options.allow_gles2)
+}
+
+/// EAGL 1.0, as on iPhone OS 2 and 3.
+fn EAGLGetVersion(env: &mut Environment, major: MutPtr<u32>, minor: MutPtr<u32>) {
+    if !major.is_null() {
+        env.mem.write(major, 1);
+    }
+    if !minor.is_null() {
+        env.mem.write(minor, 0);
+    }
+}
+
+pub const FUNCTIONS: FunctionExports = &[export_c_func!(EAGLGetVersion(_, _))];
+
 type EAGLRenderingAPI = u32;
 const kEAGLRenderingAPIOpenGLES1: EAGLRenderingAPI = 1;
-#[allow(dead_code)]
 const kEAGLRenderingAPIOpenGLES2: EAGLRenderingAPI = 2;
 #[allow(dead_code)]
 const kEAGLRenderingAPIOpenGLES3: EAGLRenderingAPI = 3;
 
 pub(super) struct EAGLContextHostObject {
+    pub(super) api: EAGLRenderingAPI,
     pub(super) gles_ctx: Option<Box<dyn GLESContext>>,
     /// Mapping of OpenGL ES renderbuffer names to `EAGLDrawable` instances
     /// (always `CAEAGLLayer*`). Retains the instance so it won't dangle.
@@ -74,6 +95,12 @@ pub(super) struct EAGLContextHostObject {
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
+    /// `GL_OES_vertex_array_object`, kept here (see `gles_guest`).
+    pub vertex_arrays: super::gles_guest::VertexArrays,
+    /// Renderbuffers given `GL_STENCIL_INDEX8_OES` storage (see `gles_guest`).
+    pub stencil_renderbuffers: std::collections::HashSet<GLuint>,
+    /// The app's framebuffer and renderbuffer names (see `gles_guest`).
+    pub fbo_names: Rc<RefCell<super::gles_guest::FboNames>>,
     /// On iOS, the framebuffer object SDL bound as current for this
     /// context's own view right after it was created. There is no true
     /// "default framebuffer" 0 on iOS the way there is on desktop GL: SDL
@@ -96,11 +123,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)alloc {
     let host_object = Box::new(EAGLContextHostObject {
+        api: kEAGLRenderingAPIOpenGLES1,
         gles_ctx: None,
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
         mapped_buffers: HashMap::new(),
+        vertex_arrays: Default::default(),
+        stencil_renderbuffers: Default::default(),
+        fbo_names: Default::default(),
         drawable_framebuffer: 0,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -129,7 +160,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api sharegroup:(id)group {
-    if api != kEAGLRenderingAPIOpenGLES1 {
+    if !allowed_api(env, api) {
         log!(
             "TODO: App requested EAGL initWithAPI:{} sharegroup:{:?}, returning nil as we only support API 1 for now",
             api,
@@ -156,7 +187,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     env.window.as_mut().unwrap().set_share_with_current_context(true);
 
-    let mut gles1_ins = create_gles1_ctx(env);
+    let mut gles1_ins = create_ctx(env, this, api);
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
     let drawable_framebuffer = {
@@ -178,11 +209,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
     env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(group).renderbuffer_drawable_bindings.clone();
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).fbo_names = env.objc.borrow::<EAGLContextHostObject>(group).fbo_names.clone();
     this
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api {
-    if api != kEAGLRenderingAPIOpenGLES1 {
+    if !allowed_api(env, api) {
         log!(
             "TODO: App requested EAGL initWithAPI:{}, returning nil as we only support API 1 for now",
             api
@@ -192,7 +224,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     GLES2_REFUSED.store(false, Ordering::Relaxed);
 
-    let mut gles1_ins = create_gles1_ctx(env);
+    let mut gles1_ins = create_ctx(env, this, api);
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
     let drawable_framebuffer = {
@@ -215,8 +247,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (EAGLRenderingAPI)API {
-    // TODO: support later API versions
-    kEAGLRenderingAPIOpenGLES1
+    env.objc.borrow::<EAGLContextHostObject>(this).api
 }
 
 - (id)sharegroup {
@@ -241,9 +272,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)renderbufferStorage:(NSUInteger)target
                fromDrawable:(id)drawable { // EAGLDrawable (always CAEAGLayer*)
-    assert!(drawable != nil); // TODO: handle unbinding
-
     assert!(target == gles11::RENDERBUFFER_OES);
+
+    if drawable == nil {
+        // Releases the bound renderbuffer's storage and its drawable.
+        let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
+        let renderbuffer = {
+            let mut gles = super::sync_context(&mut env.framework_state.opengles, &mut env.objc, window, env.current_thread);
+            unsafe {
+                gles.RenderbufferStorageOES(target, gles11::RGBA8_OES, 0, 0);
+                let mut renderbuffer = 0;
+                gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer);
+                renderbuffer as GLuint
+            }
+        };
+        let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
+        let old = host_obj.renderbuffer_drawable_bindings.borrow_mut().remove(&renderbuffer);
+        if let Some(old_drawable) = old {
+            release(env, old_drawable);
+        }
+        return true;
+    }
 
     let props: id = msg![env; drawable drawableProperties];
 
@@ -267,7 +316,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let (width, height) = {
         let bounds: CGRect = msg![env; drawable bounds];
+        // As on iOS, the drawable is its size in pixels.
+        let scale: f32 = msg![env; drawable contentsScale];
         let CGSize { width, height } = bounds.size;
+        let (width, height) = (width * scale, height * scale);
         assert!((0.0..(u32::MAX as f32)).contains(&width));
         assert!((0.0..(u32::MAX as f32)).contains(&height));
         let scale_hack = env.options.scale_hack.get();
@@ -404,6 +456,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+fn create_ctx(env: &mut Environment, this: id, api: EAGLRenderingAPI) -> Box<dyn GLESContext> {
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).api = api;
+    if api == kEAGLRenderingAPIOpenGLES2 {
+        GLES2_IN_USE.store(true, Ordering::Relaxed);
+        create_gles2_ctx(env)
+    } else {
+        create_gles1_ctx(env)
+    }
+}
 
 /// Implement framerate limiting.
 ///

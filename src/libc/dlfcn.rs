@@ -11,12 +11,18 @@ use crate::Environment;
 use std::collections::HashMap;
 
 const RTLD_DEFAULT: MutVoidPtr = Ptr::from_bits(-2 as _);
+/// Only the main executable (Darwin's own, iPhone OS 3.0+).
+const RTLD_MAIN_ONLY: MutVoidPtr = Ptr::from_bits(-5 as _);
 
 #[derive(Default)]
 pub struct State {
     /// C strings returned by `dladdr()`, which the caller doesn't free, so
     /// that each one is only allocated once.
     dladdr_strings: HashMap<String, ConstPtr<u8>>,
+    /// What `dlerror()` returns next, if anything failed since its last call.
+    error: Option<String>,
+    /// `dlerror()`'s buffer, reused for each message.
+    error_buffer: Option<MutPtr<u8>>,
 }
 
 #[allow(non_camel_case_types)]
@@ -48,21 +54,62 @@ fn dlopen(env: &mut Environment, path: ConstPtr<u8>, _mode: i32) -> MutVoidPtr {
 }
 
 fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> MutVoidPtr {
+    // For some reason, the symbols passed to dlsym() don't have the leading _.
+    let symbol_str = format!("_{}", env.mem.cstr_at_utf8(symbol).unwrap());
+    if handle == RTLD_MAIN_ONLY {
+        if let Some(&addr) = env.bins[0].exported_symbols.get(&symbol_str) {
+            return Ptr::from_bits(addr);
+        }
+        log!(
+            "dlsym(RTLD_MAIN_ONLY): no symbol {}, returning NULL",
+            symbol_str
+        );
+        env.libc_state.dlfcn.error = Some(format!("dlsym: symbol not found: {symbol_str}"));
+        return Ptr::null();
+    }
     assert!(
         handle == RTLD_DEFAULT || is_known_library(env.mem.cstr_at_utf8(handle.cast()).unwrap())
     );
-    // For some reason, the symbols passed to dlsym() don't have the leading _.
-    let symbol = format!("_{}", env.mem.cstr_at_utf8(symbol).unwrap());
-    // TODO: error handling. dlsym() should just return NULL in this case, but
-    // currently it's probably more useful to have the emulator crash if there's
-    // no symbol found, since it most likely indicates a missing host function.
-    // TODO: Symbol lookup should be scoped to the specific library requested,
-    // where appropriate!
-    let addr = env
+    let symbol = symbol_str;
+    // RTLD_DEFAULT searches the app's own binaries first, as on iOS. A
+    // handle is one of our system libraries, so only finds those: games look
+    // up the system's version of a function they also define themselves.
+    if let Some(&addr) = env
+        .bins
+        .iter()
+        .filter(|_| handle == RTLD_DEFAULT)
+        .find_map(|bin| bin.exported_symbols.get(&symbol))
+    {
+        return Ptr::from_bits(addr);
+    }
+    match env
         .dyld
         .create_proc_address(&mut env.mem, &mut env.cpu, &symbol)
-        .unwrap_or_else(|_| panic!("dlsym() for unimplemented function {symbol}"));
-    Ptr::from_bits(addr.addr_with_thumb_bit())
+    {
+        Ok(addr) => Ptr::from_bits(addr.addr_with_thumb_bit()),
+        Err(()) => {
+            // Games probe for optional symbols, but this may also be a
+            // missing host function.
+            log!(
+                "Warning: dlsym() found no symbol {}, returning NULL",
+                symbol
+            );
+            env.libc_state.dlfcn.error = Some(format!("dlsym: symbol not found: {symbol}"));
+            Ptr::null()
+        }
+    }
+}
+
+fn dlerror(env: &mut Environment) -> MutPtr<u8> {
+    let Some(error) = env.libc_state.dlfcn.error.take() else {
+        return Ptr::null();
+    };
+    if let Some(old) = env.libc_state.dlfcn.error_buffer.take() {
+        env.mem.free(old.cast());
+    }
+    let buffer = env.mem.alloc_and_write_cstr(error.as_bytes());
+    env.libc_state.dlfcn.error_buffer = Some(buffer);
+    buffer
 }
 
 /// Get a C string for `dladdr()` to return, allocating it the first time.
@@ -136,5 +183,6 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(dlopen(_, _)),
     export_c_func!(dlsym(_, _)),
     export_c_func!(dlclose(_)),
+    export_c_func!(dlerror()),
     export_c_func!(dladdr(_, _)),
 ];

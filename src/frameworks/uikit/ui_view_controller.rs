@@ -28,6 +28,7 @@ use crate::Environment;
 
 pub mod ui_navigation_controller;
 pub mod ui_tab_bar_controller;
+pub mod ui_table_view_controller;
 
 #[derive(Default)]
 struct UIViewControllerHostObject {
@@ -61,6 +62,15 @@ struct UIViewControllerHostObject {
     view_did_load_pending: bool,
     /// What the window rotated it to, if it did.
     interface_orientation: Option<UIInterfaceOrientation>,
+    /// `NSString*`, a copy.
+    title: id,
+    /// `UINavigationItem*`, made when first asked for. Retained.
+    navigation_item: id,
+    /// The navigation controller this one is on the stack of. Weak.
+    navigation_controller: id,
+    /// `NSArray*` of `UIBarButtonItem*`s for the navigation controller's
+    /// toolbar. Retained.
+    toolbar_items: id,
 }
 impl HostObject for UIViewControllerHostObject {}
 
@@ -115,8 +125,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         modal_view_controller,
         edit_button_item,
         tab_bar_item,
+        title,
+        navigation_item,
+        toolbar_items,
         ..
     } = env.objc.borrow(this);
+    release(env, title);
+    release(env, navigation_item);
+    release(env, toolbar_items);
     release(env, modal_view_controller);
     release(env, edit_button_item);
     release(env, tab_bar_item);
@@ -186,6 +202,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         set_view_controller(env, new_view, this);
     }
     retain(env, new_view);
+    // The new view takes the old one's place on screen, as on iPhone OS
+    // (games swap pages this way without adding them themselves).
+    let superview: id = if old_view != nil && new_view != nil && new_view != old_view {
+        msg![env; old_view superview]
+    } else {
+        nil
+    };
+    if superview != nil {
+        () = msg![env; superview insertSubview:new_view belowSubview:old_view];
+        () = msg![env; old_view removeFromSuperview];
+    }
     release(env, old_view);
 }
 - (id)view {
@@ -221,8 +248,59 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[(UIViewController*){:?} viewDidDisappear:{}]", this, animated);
 }
 
+- (id)title {
+    env.objc.borrow::<UIViewControllerHostObject>(this).title
+}
+// Its navigation item's title follows it, as on iOS.
 - (())setTitle:(id)title { // NSString *
-    todo_objc_setter!(this, to_rust_string(env, title));
+    let title: id = msg![env; title copy];
+    let host_object = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+    let old = std::mem::replace(&mut host_object.title, title);
+    let navigation_item = host_object.navigation_item;
+    release(env, old);
+    if navigation_item != nil {
+        () = msg![env; navigation_item setTitle:title];
+    }
+}
+
+- (id)navigationItem {
+    let item = env.objc.borrow::<UIViewControllerHostObject>(this).navigation_item;
+    if item != nil {
+        return item;
+    }
+    let title = env.objc.borrow::<UIViewControllerHostObject>(this).title;
+    let item: id = msg_class![env; UINavigationItem alloc];
+    let item: id = msg![env; item initWithTitle:title];
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).navigation_item = item;
+    item
+}
+- (id)navigationController {
+    env.objc.borrow::<UIViewControllerHostObject>(this).navigation_controller
+}
+- (())_touchHLE_setNavigationController:(id)controller {
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).navigation_controller = controller;
+}
+- (id)toolbarItems {
+    env.objc.borrow::<UIViewControllerHostObject>(this).toolbar_items
+}
+- (())setToolbarItems:(id)items { // NSArray*
+    () = msg![env; this setToolbarItems:items animated:false];
+}
+- (())setToolbarItems:(id)items // NSArray*
+             animated:(bool)animated {
+    retain(env, items);
+    let host_object = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+    let old = std::mem::replace(&mut host_object.toolbar_items, items);
+    let navigation_controller = host_object.navigation_controller;
+    release(env, old);
+    // The navigation controller's toolbar shows its top controller's items.
+    if navigation_controller != nil {
+        let top: id = msg![env; navigation_controller topViewController];
+        if top == this {
+            let toolbar: id = msg![env; navigation_controller toolbar];
+            () = msg![env; toolbar setItems:items animated:animated];
+        }
+    }
 }
 - (bool)isEditing {
     env.objc.borrow::<UIViewControllerHostObject>(this).editing
@@ -304,7 +382,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // TODO: also the navigation controller for the controllers it pushes.
 - (id)parentViewController {
-    env.objc.borrow::<UIViewControllerHostObject>(this).parent_view_controller
+    // A controller on a navigation stack has the navigation controller.
+    let host = env.objc.borrow::<UIViewControllerHostObject>(this);
+    if host.parent_view_controller != nil {
+        host.parent_view_controller
+    } else {
+        host.navigation_controller
+    }
 }
 
 // Like iPhone OS 3, the modal view covers the whole window. There's no

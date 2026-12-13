@@ -23,6 +23,8 @@ fn main() {
             "GL_ARB_matrix_palette",
             "GL_ARB_vertex_blend",
             "GL_EXT_blend_subtract",
+            "GL_EXT_framebuffer_multisample",
+            "GL_EXT_framebuffer_blit",
         ],
     )
     .write_bindings(GlobalGenerator, &mut file)
@@ -47,8 +49,20 @@ fn main() {
             "GL_OES_compressed_paletted_texture",
             "GL_OES_matrix_palette",
             "GL_OES_blend_subtract",
+            "GL_OES_point_size_array",
+            "GL_APPLE_framebuffer_multisample",
         ],
     )
     .write_bindings(GlobalGenerator, &mut file)
     .unwrap();
+
+    let mut file = File::create(out_dir.join("gles20.rs")).unwrap();
+    Registry::new(Api::Gles2, (2, 0), Profile::Core, Fallbacks::None, [])
+        .write_bindings(GlobalGenerator, &mut file)
+        .unwrap();
+
+    let mut file = File::create(out_dir.join("gles30.rs")).unwrap();
+    Registry::new(Api::Gles2, (3, 0), Profile::Core, Fallbacks::None, [])
+        .write_bindings(GlobalGenerator, &mut file)
+        .unwrap();
 }

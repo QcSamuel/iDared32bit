@@ -10,7 +10,7 @@ use crate::dyld::{
     export_c_func, export_c_func_aliased, ConstantExports, FunctionExports, HostConstant,
 };
 use crate::fs::{resolve_path, GuestPath};
-use crate::libc::clocale::{setlocale, LC_CTYPE};
+use crate::libc::clocale::{is_single_byte_locale, setlocale, LC_CTYPE};
 use crate::libc::errno::{set_errno, EEXIST, EINVAL, ENAMETOOLONG, ENOTDIR};
 use crate::libc::string::strlen;
 use crate::libc::wchar::wchar_t;
@@ -328,6 +328,16 @@ fn exit(env: &mut Environment, exit_code: i32) {
         std::process::exit(exit_code);
     }
 
+    // Like Unity's player, it gave up for lack of OpenGL ES 2.0: report that
+    // as an error, not as a normal quit.
+    let gles2_refused = &crate::frameworks::opengles::GLES2_REFUSED;
+    if exit_code != 0 && gles2_refused.load(std::sync::atomic::Ordering::Relaxed) {
+        panic!(
+            "App called exit({}) after OpenGL ES 2.0 was refused",
+            exit_code
+        );
+    }
+
     echo!("App called exit({}), returning to app picker.", exit_code);
     env.return_to_app_picker = true;
 }
@@ -356,6 +366,11 @@ fn __assert_rtn(
 /// `__stack_chk_guard` was overwritten: as on iOS, the game crashes.
 fn __stack_chk_fail(_env: &mut Environment) {
     panic!("Stack buffer overflow detected (__stack_chk_fail).");
+}
+
+/// On iOS this ends the game with SIGABRT, which games don't catch.
+fn abort(_env: &mut Environment) {
+    panic!("The game called abort().");
 }
 
 fn bsearch(
@@ -448,7 +463,7 @@ fn wcstoul(
 ) -> u32 {
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     let w_string = env.mem.wcstr_at(nptr);
     assert!(w_string.is_ascii()); // TODO
@@ -565,7 +580,7 @@ fn wcstol(
 ) -> i32 {
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     let w_string = env.mem.wcstr_at(nptr);
     assert!(w_string.is_ascii()); // TODO
@@ -584,6 +599,28 @@ fn wcstol(
         base,
         res
     );
+    res
+}
+
+fn wcstod(env: &mut Environment, nptr: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f64 {
+    // TODO: handle errno properly
+    set_errno(env, 0);
+
+    // A non-ASCII character can't be part of a number, so it ends it.
+    let (res, len) = atof_inner_generic(
+        env,
+        |env, s, idx| {
+            let c: wchar_t = env.mem.read(s + idx);
+            Ok(u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(0))
+        },
+        |_, _, _| (),
+        nptr.cast_mut(),
+        0,
+    )
+    .unwrap_or((0.0, 0));
+    if !endptr.is_null() {
+        env.mem.write(endptr, (nptr + len).cast_mut());
+    }
     res
 }
 
@@ -627,7 +664,7 @@ pub fn mbstowcs(
 
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     let size = strlen(env, s);
     let to_write = size.min(n);
@@ -649,7 +686,7 @@ fn wcstombs(
 ) -> GuestUSize {
     // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    assert!(is_single_byte_locale(env, ctype_locale));
 
     if n == 0 {
         return 0;
@@ -808,6 +845,7 @@ pub const CONSTANTS: ConstantExports = &[(
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(__stack_chk_fail()),
+    export_c_func!(abort()),
     export_c_func!(malloc(_)),
     export_c_func!(malloc_size(_)),
     export_c_func!(calloc(_, _)),
@@ -840,6 +878,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(strtol(_, _, _)),
     export_c_func!(strtoll(_, _, _)),
     export_c_func!(wcstol(_, _, _)),
+    export_c_func!(wcstod(_, _)),
     export_c_func!(realpath(_, _)),
     export_c_func_aliased!("realpath$DARWIN_EXTSN", realpath(_, _)),
     export_c_func!(mbstowcs(_, _, _)),
@@ -1097,10 +1136,15 @@ where
         if base == 0 {
             let curr: u8 = getc_fn(env, subject, offset + whitespace_len + len)?.into();
             base = if curr == b'0' {
-                let next: u8 = getc_fn(env, subject, offset + whitespace_len + len + 1)?.into();
-                ungetc_fn(env, subject, next);
+                // A lone 0 at the end of the input is octal 0.
+                let next = getc_fn(env, subject, offset + whitespace_len + len + 1)
+                    .map(Into::<u8>::into)
+                    .ok();
+                if let Some(next) = next {
+                    ungetc_fn(env, subject, next);
+                }
                 ungetc_fn(env, subject, curr);
-                if next == b'x' || next == b'X' {
+                if matches!(next, Some(b'x' | b'X')) {
                     16
                 } else {
                     8
@@ -1154,6 +1198,10 @@ where
     let s = std::str::from_utf8(&chars).unwrap();
     log_dbg!("strtol_inner_generic('{}', {})", s, base);
 
+    // Input ended before the base could be detected: no number.
+    if base == 0 {
+        return Err(());
+    }
     assert!((2..=36).contains(&base));
     let magnitude_len = len - prefix_length;
     let res = if magnitude_len > 0 {

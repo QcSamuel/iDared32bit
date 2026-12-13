@@ -5,12 +5,19 @@
  */
 //! `UIButton`.
 
-use super::{UIControlState, UIControlStateNormal};
+use super::{
+    UIControlContentHorizontalAlignment, UIControlContentHorizontalAlignmentLeft,
+    UIControlContentHorizontalAlignmentRight, UIControlState, UIControlStateNormal,
+};
+use crate::frameworks::core_graphics::cg_image::{self, CGImageRelease};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str, to_rust_string};
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
-use crate::frameworks::uikit::ui_font::UITextAlignmentCenter;
+use crate::frameworks::uikit::ui_font::{
+    UITextAlignment, UITextAlignmentCenter, UITextAlignmentLeft, UITextAlignmentRight,
+};
 use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
+use crate::image::Image;
 use crate::objc::{
     autorelease, id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes,
     release, retain, todo_objc_setter, ClassExports, HostObject, NSZonePtr,
@@ -23,9 +30,7 @@ pub const UIButtonTypeCustom: UIButtonType = 0;
 pub const UIButtonTypeRoundedRect: UIButtonType = 1;
 #[allow(dead_code)]
 const UIButtonTypeDetailDisclosure: UIButtonType = 2;
-#[allow(dead_code)]
 const UIButtonTypeInfoLight: UIButtonType = 3;
-#[allow(dead_code)]
 const UIButtonTypeInfoDark: UIButtonType = 4;
 #[allow(dead_code)]
 const UIButtonTypeContactAdd: UIButtonType = 5;
@@ -65,6 +70,10 @@ pub struct UIButtonHostObject {
     /// Values are `UIImage*`
     background_images_for_states: HashMap<UIControlState, id>,
     title_edge_insets: UIEdgeInsets,
+    image_edge_insets: UIEdgeInsets,
+    reverses_title_shadow_when_highlighted: bool,
+    /// Whether the title label's shadow offset is reversed right now.
+    title_shadow_reversed: bool,
 }
 impl_HostObject_with_superclass!(UIButtonHostObject);
 impl Default for UIButtonHostObject {
@@ -81,6 +90,9 @@ impl Default for UIButtonHostObject {
             images_for_states: HashMap::new(),
             background_images_for_states: HashMap::new(),
             title_edge_insets: Default::default(),
+            image_edge_insets: Default::default(),
+            reverses_title_shadow_when_highlighted: false,
+            title_shadow_reversed: false,
         }
     }
 }
@@ -93,6 +105,18 @@ fn update(env: &mut Environment, this: id) {
     () = msg![env; title_label setTextColor:title_color];
     let shadow_color: id = msg![env; this currentTitleShadowColor];
     () = msg![env; title_label setShadowColor:shadow_color];
+    let highlighted: bool = msg![env; this isHighlighted];
+    let host_obj = env.objc.borrow_mut::<UIButtonHostObject>(this);
+    let reversed = highlighted && host_obj.reverses_title_shadow_when_highlighted;
+    if reversed != host_obj.title_shadow_reversed {
+        host_obj.title_shadow_reversed = reversed;
+        let offset: CGSize = msg![env; title_label shadowOffset];
+        let offset = CGSize {
+            width: -offset.width,
+            height: -offset.height,
+        };
+        () = msg![env; title_label setShadowOffset:offset];
+    }
 
     let image_view: id = msg![env; this imageView];
     let image: id = msg![env; this currentImage];
@@ -162,10 +186,65 @@ fn set_type(env: &mut Environment, button: id, type_: UIButtonType) {
             () = msg![env; layer setCornerRadius:(10.0 as CGFloat)];
             // TODO: set border, once supported
         }
+        UIButtonTypeInfoLight | UIButtonTypeInfoDark => {
+            let image = info_image(env, type_ == UIButtonTypeInfoLight);
+            () = msg![env; button setImage:image forState:UIControlStateNormal];
+            // iPhone OS 3's size; buttons from nibs keep their own.
+            let bounds: CGRect = msg![env; button bounds];
+            if bounds.size.width == 0.0 && bounds.size.height == 0.0 {
+                let frame: CGRect = msg![env; button frame];
+                let frame = CGRect {
+                    origin: frame.origin,
+                    size: CGSize {
+                        width: 18.0,
+                        height: 19.0,
+                    },
+                };
+                () = msg![env; button setFrame:frame];
+            }
+        }
         _ => {
             log!("TODO: UIButtonType {}", type_);
         }
     }
+}
+
+/// The info button's icon: an "i" in a ring, 18x19pt, drawn at 2x.
+/// Light is white, for dark backgrounds; dark is grey.
+fn info_image(env: &mut Environment, light: bool) -> id {
+    use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+    let (width, height) = (36, 38);
+    let mut pixmap = Pixmap::new(width, height).unwrap();
+    let mut paint = Paint::default();
+    paint.set_color(if light {
+        Color::WHITE
+    } else {
+        Color::from_rgba8(0x50, 0x50, 0x50, 0xff)
+    });
+    paint.anti_alias = true;
+    let (cx, cy) = (18.0, 19.0);
+    let ring = PathBuilder::from_circle(cx, cy, 15.0).unwrap();
+    let stroke = Stroke {
+        width: 3.0,
+        ..Default::default()
+    };
+    pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
+    let dot = PathBuilder::from_circle(cx, cy - 7.0, 2.5).unwrap();
+    let stem = PathBuilder::from_rect(Rect::from_xywh(cx - 2.0, cy - 2.0, 4.0, 11.0).unwrap());
+    for path in [dot, stem] {
+        pixmap.fill_path(
+            &path,
+            &paint,
+            Default::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    let image = Image::from_pixel_vec(pixmap.take(), (width, height));
+    let cg_image = cg_image::from_image(env, image);
+    let res: id = msg_class![env; UIImage imageWithCGImage:cg_image scale:2.0f32 orientation:0];
+    CGImageRelease(env, cg_image);
+    res
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -265,6 +344,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         images_for_states,
         background_images_for_states,
         title_edge_insets: _,
+        image_edge_insets: _,
+        reverses_title_shadow_when_highlighted: _,
+        title_shadow_reversed: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
     release(env, title_label);
@@ -319,11 +401,35 @@ pub const CLASSES: ClassExports = objc_classes! {
         size.width.min(bounds.size.width - image_size.width)
     };
     let content_width = if image == nil { title_width } else { image_size.width + title_width };
-    let x = bounds.origin.x + ((bounds.size.width - content_width) / 2.0).round();
+    // TODO: UIControlContentHorizontalAlignmentFill (laid out as centred)
+    let alignment: UIControlContentHorizontalAlignment = msg![env; this contentHorizontalAlignment];
+    let (x, text_alignment) = match alignment {
+        UIControlContentHorizontalAlignmentLeft => (0.0, UITextAlignmentLeft),
+        UIControlContentHorizontalAlignmentRight => {
+            (bounds.size.width - content_width, UITextAlignmentRight)
+        }
+        _ => (((bounds.size.width - content_width) / 2.0).round(), UITextAlignmentCenter),
+    };
+    let x = bounds.origin.x + x;
+    // A title alone has the whole width, so it's aligned within it.
+    let old_alignment: UITextAlignment = msg![env; title_label textAlignment];
+    if old_alignment != text_alignment {
+        () = msg![env; title_label setTextAlignment:text_alignment];
+    }
+    // The image's insets move it within the space it's aligned in.
+    let image_insets = env.objc.borrow::<UIButtonHostObject>(this).image_edge_insets;
+    let image_dx = match alignment {
+        UIControlContentHorizontalAlignmentLeft => image_insets.left,
+        UIControlContentHorizontalAlignmentRight => -image_insets.right,
+        _ => (image_insets.left - image_insets.right) / 2.0,
+    };
+    let image_dy = (image_insets.top - image_insets.bottom) / 2.0;
     let image_frame = CGRect {
         origin: CGPoint {
-            x,
-            y: bounds.origin.y + ((bounds.size.height - image_size.height) / 2.0).round(),
+            x: x + image_dx,
+            y: bounds.origin.y
+                + ((bounds.size.height - image_size.height) / 2.0).round()
+                + image_dy,
         },
         size: image_size,
     };
@@ -345,6 +451,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setTitleEdgeInsets:(UIEdgeInsets)insets {
     env.objc.borrow_mut::<UIButtonHostObject>(this).title_edge_insets = insets;
+    () = msg![env; this setNeedsLayout];
+}
+- (())setImageEdgeInsets:(UIEdgeInsets)insets {
+    env.objc.borrow_mut::<UIButtonHostObject>(this).image_edge_insets = insets;
     () = msg![env; this setNeedsLayout];
 }
 
@@ -519,6 +629,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     if let Some(old) = host_obj.title_shadow_colors_for_states.insert(state, color) {
         release(env, old);
     }
+    update(env, this);
+}
+
+- (bool)reversesTitleShadowWhenHighlighted {
+    env.objc
+        .borrow::<UIButtonHostObject>(this)
+        .reverses_title_shadow_when_highlighted
+}
+- (())setReversesTitleShadowWhenHighlighted:(bool)reverses {
+    env.objc
+        .borrow_mut::<UIButtonHostObject>(this)
+        .reverses_title_shadow_when_highlighted = reverses;
     update(env, this);
 }
 

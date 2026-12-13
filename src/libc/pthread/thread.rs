@@ -5,8 +5,9 @@
  */
 //! Threads.
 
-use crate::abi::GuestFunction;
+use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{export_c_func, FunctionExports};
+use crate::environment::ThreadBlock;
 use crate::libc::errno::{EDEADLK, EINVAL, ESRCH};
 use crate::mem::{self, ConstPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead, PAGE_SIZE};
 use crate::{Environment, ThreadId};
@@ -21,6 +22,12 @@ impl State {
     fn get(env: &mut Environment) -> &mut Self {
         &mut env.libc_state.pthread.thread
     }
+    /// Whether `pthread_cancel` was called for the thread.
+    pub fn cancel_pending(&self, thread_id: ThreadId) -> bool {
+        self.threads
+            .values()
+            .any(|o| o.thread_id == thread_id && o.cancel_pending && o.cancel_enabled)
+    }
 }
 
 /// Apple's implementation is a 4-byte magic number followed by an 36-byte
@@ -34,7 +41,9 @@ pub struct pthread_attr_t {
     stacksize: GuestUSize,
     policy: i32,
     schedparam: sched_param,
-    _unused: [u32; 5],
+    /// Top of a stack the app gave, or 0.
+    stackaddr: GuestUSize,
+    _unused: [u32; 4],
 }
 unsafe impl SafeRead for pthread_attr_t {}
 
@@ -51,17 +60,40 @@ const DEFAULT_ATTR: pthread_attr_t = pthread_attr_t {
     stacksize: mem::Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE,
     policy: 1, // SCHED_OTHER
     schedparam: sched_param { sched_priority: 0 },
-    _unused: [0; 5],
+    stackaddr: 0,
+    _unused: [0; 4],
 };
 
-/// Apple's implementation is a 4-byte magic number followed by a massive
-/// (>4KiB) opaque region. We will store the actual data on the host instead.
+/// Apple's `struct _opaque_pthread_t`: a magic number, the cleanup handler
+/// stack (used by the `pthread_cleanup_push` macro) and an opaque region. We
+/// will store the actual data on the host instead.
 #[repr(C, packed)]
 pub struct OpaqueThread {
     /// Magic number (must be [MAGIC_THREAD])
     magic: u32,
+    /// `struct __darwin_pthread_handler_rec*`
+    cleanup_stack: MutPtr<HandlerRec>,
+    _opaque: [u8; 596],
 }
 unsafe impl SafeRead for OpaqueThread {}
+impl OpaqueThread {
+    fn new() -> Self {
+        OpaqueThread {
+            magic: MAGIC_THREAD,
+            cleanup_stack: Ptr::null(),
+            _opaque: [0; 596],
+        }
+    }
+}
+
+/// Apple's `struct __darwin_pthread_handler_rec`.
+#[repr(C, packed)]
+struct HandlerRec {
+    routine: GuestFunction,
+    arg: MutVoidPtr,
+    next: MutPtr<HandlerRec>,
+}
+unsafe impl SafeRead for HandlerRec {}
 
 #[allow(non_camel_case_types)]
 pub type pthread_t = MutPtr<OpaqueThread>;
@@ -70,7 +102,14 @@ struct ThreadHostObject {
     thread_id: ThreadId,
     joined_by: Option<ThreadId>,
     attr: pthread_attr_t,
+    /// `pthread_cancel()` was called: it ends at a cancellation point.
+    cancel_pending: bool,
+    /// `pthread_setcancelstate()`: while off, a cancel waits.
+    cancel_enabled: bool,
 }
+
+/// What a cancelled thread returns.
+const PTHREAD_CANCELED: MutVoidPtr = Ptr::from_bits(1);
 
 /// Arbitrarily-chosen magic number for `pthread_attr_t` (not Apple's).
 const MAGIC_ATTR: u32 = u32::from_be_bytes(*b"ThAt");
@@ -110,6 +149,34 @@ pub fn pthread_attr_setdetachstate(
     let mut attr_copy = env.mem.read(attr);
     attr_copy.detachstate = detachstate;
     env.mem.write(attr, attr_copy);
+    0 // success
+}
+// Darwin's stack address is the stack's top (it grows down from there).
+fn pthread_attr_setstackaddr(
+    env: &mut Environment,
+    attr: MutPtr<pthread_attr_t>,
+    stackaddr: MutVoidPtr,
+) -> i32 {
+    if attr.is_null() || !stackaddr.to_bits().is_multiple_of(PAGE_SIZE) {
+        return EINVAL;
+    }
+    check_magic!(env, attr, MAGIC_ATTR);
+    let mut attr_copy = env.mem.read(attr);
+    attr_copy.stackaddr = stackaddr.to_bits();
+    env.mem.write(attr, attr_copy);
+    0 // success
+}
+fn pthread_attr_getstackaddr(
+    env: &mut Environment,
+    attr: MutPtr<pthread_attr_t>,
+    stackaddr: MutPtr<MutVoidPtr>,
+) -> i32 {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    check_magic!(env, attr, MAGIC_ATTR);
+    let addr = env.mem.read(attr).stackaddr;
+    env.mem.write(stackaddr, Ptr::from_bits(addr));
     0 // success
 }
 fn pthread_attr_getstacksize(
@@ -205,6 +272,7 @@ fn pthread_attr_destroy(env: &mut Environment, attr: MutPtr<pthread_attr_t>) -> 
             stacksize: 0,
             policy: 0,
             schedparam: Default::default(),
+            stackaddr: 0,
             _unused: Default::default(),
         },
     );
@@ -225,11 +293,10 @@ pub fn pthread_create(
         DEFAULT_ATTR
     };
 
-    let thread_id = env.new_thread(start_routine, user_data, attr.stacksize);
+    let stack_top = (attr.stackaddr != 0).then_some(attr.stackaddr);
+    let thread_id = env.new_thread(start_routine, user_data, attr.stacksize, stack_top);
 
-    let opaque = env.mem.alloc_and_write(OpaqueThread {
-        magic: MAGIC_THREAD,
-    });
+    let opaque = env.mem.alloc_and_write(OpaqueThread::new());
     env.mem.write(thread, opaque);
 
     assert!(!State::get(env).threads.contains_key(&opaque));
@@ -239,12 +306,32 @@ pub fn pthread_create(
             thread_id,
             joined_by: None,
             attr,
+            cancel_pending: false,
+            cancel_enabled: true,
         },
     );
 
     log_dbg!("pthread_create({:?}, {:?}, {:?}, {:?}) => 0 (success), created new pthread_t {:?} (thread ID: {})", thread, attr, start_routine, user_data, opaque, thread_id);
 
     0 // success
+}
+
+/// Darwin's `pthread_create` for a thread that only starts once given to
+/// `thread_resume`.
+fn pthread_create_suspended_np(
+    env: &mut Environment,
+    thread: MutPtr<pthread_t>,
+    attr: ConstPtr<pthread_attr_t>,
+    start_routine: GuestFunction, // (*void)(void *)
+    user_data: MutVoidPtr,
+) -> i32 {
+    let res = pthread_create(env, thread, attr, start_routine, user_data);
+    if res == 0 {
+        let pthread = env.mem.read(thread);
+        let thread_id = State::get(env).threads[&pthread].thread_id;
+        env.suspend_thread(thread_id);
+    }
+    res
 }
 
 fn pthread_equal(env: &mut Environment, thread1: pthread_t, thread2: pthread_t) -> i32 {
@@ -265,17 +352,32 @@ pub fn thread_id_for_pthread(env: &mut Environment, thread: pthread_t) -> Option
         .map(|host_object| host_object.thread_id)
 }
 
+/// Lets the other threads run before this one carries on.
+fn pthread_yield_np(env: &mut Environment) {
+    env.yield_thread(ThreadBlock::NotBlocked);
+}
+
 pub fn pthread_self(env: &mut Environment) -> pthread_t {
     let current_thread = env.current_thread;
+    if current_thread == 0 {
+        return pthread_for_main_thread(env);
+    }
+    let (&ptr, _) = State::get(env)
+        .threads
+        .iter()
+        .find(|&(_ptr, host_obj)| host_obj.thread_id == current_thread)
+        .unwrap();
+    ptr
+}
 
+/// The main thread's `pthread_t`, from any thread.
+pub fn pthread_for_main_thread(env: &mut Environment) -> pthread_t {
     // The main thread is a special case since it's not created via pthreads,
     // so we need to create its object on-demand.
-    if current_thread == 0 && !State::get(env).main_thread_object_created {
+    if !State::get(env).main_thread_object_created {
         State::get(env).main_thread_object_created = true;
 
-        let opaque = env.mem.alloc_and_write(OpaqueThread {
-            magic: MAGIC_THREAD,
-        });
+        let opaque = env.mem.alloc_and_write(OpaqueThread::new());
 
         assert!(!State::get(env).threads.contains_key(&opaque));
         State::get(env).threads.insert(
@@ -284,6 +386,8 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
                 thread_id: 0,
                 joined_by: None,
                 attr: DEFAULT_ATTR,
+                cancel_pending: false,
+                cancel_enabled: true,
             },
         );
         log_dbg!(
@@ -295,20 +399,42 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
     let (&ptr, _) = State::get(env)
         .threads
         .iter()
-        .find(|&(_ptr, host_obj)| host_obj.thread_id == current_thread)
+        .find(|&(_ptr, host_obj)| host_obj.thread_id == 0)
         .unwrap();
     ptr
 }
 
 fn pthread_exit(env: &mut Environment, value_ptr: MutVoidPtr) {
+    exit_thread(env, value_ptr)
+}
+
+/// Runs the thread's cleanup handlers, newest first, as Darwin does when a
+/// thread exits or is cancelled, then ends it.
+fn exit_thread(env: &mut Environment, value_ptr: MutVoidPtr) {
+    let thread = pthread_self(env);
+    let stack: MutPtr<MutPtr<HandlerRec>> = (thread.cast::<u8>() + 4).cast();
+    loop {
+        let rec = env.mem.read(stack);
+        if rec.is_null() {
+            break;
+        }
+        let HandlerRec { routine, arg, next } = env.mem.read(rec);
+        env.mem.write(stack, next);
+        () = routine.call_from_host(env, (arg,));
+    }
     env.exit_current_thread(value_ptr)
 }
 
 fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoidPtr>) -> i32 {
+    testcancel(env);
     let current_thread = env.current_thread;
     let curr_pthread_t = pthread_self(env);
     // The joinee is the thread that is being waited on.
-    let joinee_thread = State::get(env).threads.get_mut(&thread).unwrap().thread_id;
+    let Some(joinee) = State::get(env).threads.get(&thread) else {
+        log_dbg!("Thread attempted join with no thread, returning ESRCH!");
+        return ESRCH;
+    };
+    let joinee_thread = joinee.thread_id;
 
     // FIXME?: Blocking on the main thread is technically allowed, but
     // effectively useless (as the main thread exiting means the whole
@@ -374,8 +500,53 @@ fn pthread_setcanceltype(_env: &mut Environment, type_: i32, oldtype: MutPtr<i32
     log!("TODO: pthread_setcanceltype({}, {:?})", type_, oldtype);
     0
 }
-fn pthread_testcancel(_env: &mut Environment) {
-    log!("TODO: pthread_testcancel()");
+// Deferred cancellation, the default: the thread ends at its next
+// cancellation point. TODO: pthread_cond_wait() and timedwait() are ones
+// too, but must lock the mutex again first.
+fn pthread_cancel(env: &mut Environment, thread: pthread_t) -> i32 {
+    let Some(host_object) = State::get(env).threads.get_mut(&thread) else {
+        return ESRCH;
+    };
+    host_object.cancel_pending = true;
+    0
+}
+const PTHREAD_CANCEL_ENABLE: i32 = 1;
+const PTHREAD_CANCEL_DISABLE: i32 = 0;
+fn pthread_setcancelstate(env: &mut Environment, state: i32, oldstate: MutPtr<i32>) -> i32 {
+    if state != PTHREAD_CANCEL_ENABLE && state != PTHREAD_CANCEL_DISABLE {
+        return EINVAL;
+    }
+    let thread_id = env.current_thread;
+    let threads = &mut State::get(env).threads;
+    // The main thread may have no object yet, but is never cancelled.
+    let old = match threads.values_mut().find(|o| o.thread_id == thread_id) {
+        Some(o) => std::mem::replace(&mut o.cancel_enabled, state == PTHREAD_CANCEL_ENABLE),
+        None => true,
+    };
+    if !oldstate.is_null() {
+        let old = if old {
+            PTHREAD_CANCEL_ENABLE
+        } else {
+            PTHREAD_CANCEL_DISABLE
+        };
+        env.mem.write(oldstate, old);
+    }
+    0
+}
+fn pthread_testcancel(env: &mut Environment) {
+    testcancel(env);
+}
+
+/// A cancellation point: ends the current thread if it was cancelled.
+pub fn testcancel(env: &mut Environment) {
+    let current_thread = env.current_thread;
+    if current_thread == 0 {
+        return; // The main thread is never cancelled here.
+    }
+    if State::get(env).cancel_pending(current_thread) {
+        log_dbg!("Thread {} cancelled", current_thread);
+        exit_thread(env, PTHREAD_CANCELED);
+    }
 }
 
 #[allow(non_camel_case_types)]
@@ -453,6 +624,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_attr_setdetachstate(_, _)),
     export_c_func!(pthread_attr_getstacksize(_, _)),
     export_c_func!(pthread_attr_setstacksize(_, _)),
+    export_c_func!(pthread_attr_setstackaddr(_, _)),
+    export_c_func!(pthread_attr_getstackaddr(_, _)),
     export_c_func!(pthread_attr_setinheritsched(_, _)),
     export_c_func!(pthread_attr_getschedpolicy(_, _)),
     export_c_func!(pthread_attr_setschedpolicy(_, _)),
@@ -460,12 +633,16 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_attr_setschedparam(_, _)),
     export_c_func!(pthread_attr_destroy(_)),
     export_c_func!(pthread_create(_, _, _, _)),
+    export_c_func!(pthread_create_suspended_np(_, _, _, _)),
     export_c_func!(pthread_equal(_, _)),
     export_c_func!(pthread_self()),
+    export_c_func!(pthread_yield_np()),
     export_c_func!(pthread_join(_, _)),
     export_c_func!(pthread_exit(_)),
     export_c_func!(pthread_detach(_)),
     export_c_func!(pthread_setcanceltype(_, _)),
+    export_c_func!(pthread_setcancelstate(_, _)),
+    export_c_func!(pthread_cancel(_)),
     export_c_func!(pthread_testcancel()),
     export_c_func!(pthread_mach_thread_np(_)),
     export_c_func!(pthread_get_stackaddr_np(_)),

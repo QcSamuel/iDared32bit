@@ -26,6 +26,7 @@ use std::collections::HashMap;
 
 type UIWebViewNavigationType = NSInteger;
 const UIWebViewNavigationTypeLinkClicked: UIWebViewNavigationType = 0;
+const UIWebViewNavigationTypeReload: UIWebViewNavigationType = 3;
 const UIWebViewNavigationTypeBackForward: UIWebViewNavigationType = 4;
 const UIWebViewNavigationTypeOther: UIWebViewNavigationType = 5;
 
@@ -37,6 +38,8 @@ enum Load {
     Html(String, id),
     /// `goBack` (true) or `goForward` (false).
     History(bool),
+    /// `reload`.
+    Reload,
 }
 
 #[derive(Default)]
@@ -116,7 +119,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // Pages are laid out at their own size, as with this off.
-- (())setScalesPageToFit:(bool)_scales {}
+// Pages are always laid out at the view's width, as with NO.
+- (())setScalesPageToFit:(bool)scales {
+    if scales {
+        log!("TODO: UIWebView scalesPageToFit (pages aren't scaled)");
+    }
+}
 
 - (id)delegate {
     env.objc.borrow::<UIWebViewHostObject>(this).delegate
@@ -145,6 +153,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())goForward {
     start_load(env, this, Load::History(false));
+}
+- (())reload {
+    start_load(env, this, Load::Reload);
 }
 
 - (())loadRequest:(id)request { // NSURLRequest*
@@ -342,7 +353,7 @@ fn add_scroll_view(env: &mut Environment, web_view: id) {
 fn release_load(env: &mut Environment, load: Option<Load>) {
     match load {
         Some(Load::Request(object) | Load::Html(_, object)) => release(env, object),
-        Some(Load::History(_)) | None => (),
+        Some(Load::History(_) | Load::Reload) | None => (),
     }
 }
 
@@ -383,6 +394,10 @@ fn run_load(env: &mut Environment, web_view: id, load: Load) {
             go_history(env, web_view, back);
             return;
         }
+        Load::Reload => {
+            reload(env, web_view);
+            return;
+        }
     };
     if should_start(env, web_view, request, UIWebViewNavigationTypeOther) {
         let url: id = msg![env; request URL];
@@ -398,15 +413,15 @@ fn load_url(env: &mut Environment, web_view: id, url: id, html: Option<String>) 
     let is_file: bool = msg![env; url isFileURL];
     let html = html.or_else(|| is_file.then(|| read_file(env, url)));
     let Some(html) = html else {
-        let url = msg![env; url description];
+        let description = msg![env; url description];
         log!(
             "UIWebView can't load {:?} without network access, failing as if offline",
-            to_rust_string(env, url),
+            to_rust_string(env, description),
         );
         env.objc.borrow_mut::<UIWebViewHostObject>(web_view).loading = false;
         let delegate = env.objc.borrow::<UIWebViewHostObject>(web_view).delegate;
         if responds(env, delegate, "webView:didFailLoadWithError:") {
-            let error = offline_error(env);
+            let error = offline_error(env, url);
             () = msg![env; delegate webView:web_view didFailLoadWithError:error];
         }
         return;
@@ -431,6 +446,25 @@ fn finish_load(env: &mut Environment, web_view: id, html: &str) {
     show_page(env, web_view, html);
     env.objc.borrow_mut::<UIWebViewHostObject>(web_view).loading = false;
     tell_delegate(env, web_view, "webViewDidFinishLoad:");
+}
+
+/// Shows the page again, read again if it's a file, without changing the
+/// history. Nothing happens if no page is shown.
+fn reload(env: &mut Environment, web_view: id) {
+    let host = env.objc.borrow::<UIWebViewHostObject>(web_view);
+    let (url, Some(html)) = (host.base_url, host.html.clone()) else {
+        return;
+    };
+    let request: id = msg_class![env; NSURLRequest requestWithURL:url];
+    if !should_start(env, web_view, request, UIWebViewNavigationTypeReload) {
+        return;
+    }
+    env.objc.borrow_mut::<UIWebViewHostObject>(web_view).loading = true;
+    tell_delegate(env, web_view, "webViewDidStartLoad:");
+    let is_file: bool = msg![env; url isFileURL];
+    let html = if is_file { read_file(env, url) } else { html };
+    env.objc.borrow_mut::<UIWebViewHostObject>(web_view).html = Some(html.clone());
+    finish_load(env, web_view, &html);
 }
 
 /// Shows the previous (`back`) or next page again.

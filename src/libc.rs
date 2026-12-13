@@ -54,6 +54,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ctype::CONSTANTS,
         stdio::CONSTANTS,
         stdlib::CONSTANTS,
+        netdb::CONSTANTS,
         mach::init::CONSTANTS,
     ],
     function_exports: &[
@@ -126,6 +127,7 @@ pub struct State {
     dirent: dirent::State,
     dlfcn: dlfcn::State,
     keymgr: keymgr::State,
+    mach_o: mach_o::State,
     math: math::State,
     posix_io: posix_io::State,
     pub pthread: pthread::State,
@@ -137,8 +139,10 @@ pub struct State {
     time: time::State,
     errno: errno::State,
     netdb: netdb::State,
+    inet: arpa::inet::State,
     clocale: clocale::State,
     mach_vm: mach::vm_map::State,
     malloc: malloc::State,
     mman: sys::mman::State,
+    unistd: unistd::State,
 }

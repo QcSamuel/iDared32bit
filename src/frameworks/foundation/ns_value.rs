@@ -31,10 +31,36 @@ use std::collections::HashMap;
 pub struct State {
     /// `objCType` strings, allocated once each.
     objc_type_strings: HashMap<u8, ConstPtr<u8>>,
+    /// Shared NSNumbers for the integers -1 to 12, never freed.
+    small_ints: HashMap<i32, id>,
 }
 
-#[derive(Debug)]
+/// Like Core Foundation, gives the integers -1 to 12 one shared NSNumber
+/// each, which holds a reference of its own so it's never freed. Games
+/// rely on it: e.g. a small `numberWithInt:` used after its pool drained.
+fn init_int(env: &mut Environment, this: id, value: i32) -> id {
+    let ns_number: Class = msg_class![env; NSNumber class];
+    let class: Class = msg![env; this class];
+    if !(-1..=12).contains(&value) || class != ns_number {
+        *env.objc.borrow_mut(this) = NSNumberHostObject::Int(value);
+        return this;
+    }
+    release(env, this);
+    let cache = &env.framework_state.foundation.ns_value.small_ints;
+    if let Some(&number) = cache.get(&value) {
+        return retain(env, number);
+    }
+    let number: id = msg![env; ns_number alloc];
+    *env.objc.borrow_mut(number) = NSNumberHostObject::Int(value);
+    let cache = &mut env.framework_state.foundation.ns_value.small_ints;
+    cache.insert(value, number);
+    retain(env, number)
+}
+
+#[derive(Debug, PartialEq)]
 pub(super) enum NSValueHostObject {
+    /// From `valueWithNonretainedObject:`.
+    Object(id),
     CGPoint(CGPoint),
     CGSize(CGSize),
     CGRect(CGRect),
@@ -123,6 +149,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_class![env; NSNumber numberWithUnsignedInt:(ptr.to_bits())]
 }
 
++ (id)valueWithNonretainedObject:(id)object {
+    let host_object = Box::new(NSValueHostObject::Object(object));
+    let new = env.objc.alloc_object(this, host_object, &mut env.mem);
+    autorelease(env, new)
+}
+
 + (id)valueWithCGPoint:(CGPoint)value {
     let host_object = Box::new(NSValueHostObject::CGPoint(value));
     let new = env.objc.alloc_object(this, host_object, &mut env.mem);
@@ -145,6 +177,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(NSValueHostObject::CATransform3D(value));
     let new = env.objc.alloc_object(this, host_object, &mut env.mem);
     autorelease(env, new)
+}
+
+- (id)nonretainedObjectValue {
+    match env.objc.borrow::<NSValueHostObject>(this) {
+        NSValueHostObject::Object(object) => *object,
+        _ => unimplemented!()
+    }
 }
 
 - (CGPoint)CGPointValue {
@@ -184,7 +223,78 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, this)
 }
 
+- (NSUInteger)hash {
+    // Equal values must have equal hashes. Only objects are hashed, as
+    // the other values hold floats.
+    match env.objc.borrow::<NSValueHostObject>(this) {
+        NSValueHostObject::Object(object) => {
+            super::hash_helper(&object.to_bits())
+        }
+        _ => 0,
+    }
+}
+
+- (bool)isEqual:(id)other {
+    if this == other {
+        return true;
+    }
+    let value_class: Class = msg_class![env; NSValue class];
+    let number_class: Class = msg_class![env; NSNumber class];
+    if other == nil
+        || !msg![env; other isKindOfClass:value_class]
+        || msg![env; other isKindOfClass:number_class]
+    {
+        return false;
+    }
+    msg![env; this isEqualToValue:other]
+}
+
+- (bool)isEqualToValue:(id)other {
+    other != nil
+        && env.objc.borrow::<NSValueHostObject>(this)
+            == env.objc.borrow::<NSValueHostObject>(other)
+}
+
+- (())getValue:(MutVoidPtr)buffer {
+    let mem = &mut env.mem;
+    if let Some(host) = env.objc.get_host_object(this) {
+        if let Some(value) = host.as_any().downcast_ref::<NSValueHostObject>() {
+            match *value {
+                NSValueHostObject::Object(o) => mem.write(buffer.cast(), o),
+                NSValueHostObject::CGPoint(v) => mem.write(buffer.cast(), v),
+                NSValueHostObject::CGSize(v) => mem.write(buffer.cast(), v),
+                NSValueHostObject::CGRect(v) => mem.write(buffer.cast(), v),
+                NSValueHostObject::CATransform3D(v) => mem.write(buffer.cast(), v),
+            }
+            return;
+        }
+        if let Some(number) = host.as_any().downcast_ref::<NSNumberHostObject>() {
+            match *number {
+                NSNumberHostObject::Bool(v) => mem.write(buffer.cast(), v as u8),
+                NSNumberHostObject::UnsignedLongLong(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::UnsignedInt(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::Int(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::LongLong(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::Float(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::Double(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::Short(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::UnsignedShort(v) => mem.write(buffer.cast(), v),
+                NSNumberHostObject::Char(v) => mem.write(buffer.cast(), v),
+            }
+            return;
+        }
+    }
+    unimplemented!("getValue: for {:?}", this);
+}
+
 - (MutVoidPtr)pointerValue {
+    if let Some(NSValueHostObject::Object(object)) = env
+        .objc
+        .get_host_object(this)
+        .and_then(|o| o.as_any().downcast_ref())
+    {
+        return object.cast();
+    }
     let class: Class = msg![env; this class];
     assert!(class == env.objc.get_known_class("NSNumber", &mut env.mem));
     // According to the docs, `If the value object was not created to hold
@@ -326,11 +436,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())encodeWithCoder:(id)coder {
     let host_object = env.objc.borrow::<NSNumberHostObject>(this);
-    let (key, val) = match host_object {
-        NSNumberHostObject::Int(i) => ("NS.intval", plist::Value::Integer((*i).into())),
-        NSNumberHostObject::Double(d) => ("NS.dblval", plist::Value::Real(*d)),
-        NSNumberHostObject::Bool(b) => ("NS.boolval", plist::Value::Boolean(*b)),
-        _ => unimplemented!("{:?}", host_object)
+    // Only the keys decode_current_number reads: integers of every size as
+    // NS.intval, floats as NS.dblval (a float fits in a double exactly).
+    let int = |i: i64| ("NS.intval", plist::Value::Integer(i.into()));
+    let (key, val) = match *host_object {
+        NSNumberHostObject::Bool(b) => ("NS.boolval", plist::Value::Boolean(b)),
+        NSNumberHostObject::Char(i) => int(i.into()),
+        NSNumberHostObject::Short(i) => int(i.into()),
+        NSNumberHostObject::UnsignedShort(i) => int(i.into()),
+        NSNumberHostObject::Int(i) => int(i.into()),
+        NSNumberHostObject::UnsignedInt(i) => int(i.into()),
+        NSNumberHostObject::LongLong(i) => int(i),
+        NSNumberHostObject::UnsignedLongLong(i) => {
+            ("NS.intval", plist::Value::Integer(i.into()))
+        }
+        NSNumberHostObject::Float(f) => ("NS.dblval", plist::Value::Real(f.into())),
+        NSNumberHostObject::Double(d) => ("NS.dblval", plist::Value::Real(d)),
     };
 
     let scope = get_value_to_encode_for_current_key(env, coder);
@@ -363,18 +484,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithInt:(i32)value {
-    *env.objc.borrow_mut(this) = NSNumberHostObject::Int(value);
-    this
+    init_int(env, this, value)
 }
 
 - (id)initWithLong:(i32)value {
-    *env.objc.borrow_mut(this) = NSNumberHostObject::Int(value);
-    this
+    init_int(env, this, value)
 }
 
 - (id)initWithInteger:(NSInteger)value {
-    *env.objc.borrow_mut(this) = NSNumberHostObject::Int(value);
-    this
+    init_int(env, this, value)
 }
 
 - (id)initWithUnsignedInteger:(NSUInteger)value {

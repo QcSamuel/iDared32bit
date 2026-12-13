@@ -281,6 +281,11 @@ Other options:
         Enabling this option may solve some rendering issues, but implies
         a performance hit which is undesirable in most of the cases.
 
+    --allow-opengl-es-2
+        Lets games make OpenGL ES 2.0 contexts. Only a small part of
+        OpenGL ES 2.0 is there yet, so most games that need it will still
+        stop, but this shows how far each gets.
+
     --allow-network-access
         Allow games to access the Internet and the local network.
 
@@ -294,6 +299,11 @@ Other options:
         This only affects return value of glGetError as seen by the guest
         and nothing else. Should be enabled only for games which really
         need this behaviour.
+
+    --log-gl-errors
+        Debugging aid: check for OpenGL errors before and after every OpenGL ES
+        call a game makes, and log each one once, with the call's line in
+        gles_guest.rs. The game's own glGetError then no longer sees them.
 
     --zero-stack-after-guest-to-host-call=<bytes>
         After a guest-to-host call returns, zero out the given number of

@@ -16,6 +16,7 @@ pub mod ui_label;
 pub mod ui_navigation_bar;
 pub mod ui_page_control;
 pub mod ui_picker_view;
+pub mod ui_progress_view;
 pub mod ui_scroll_view;
 pub mod ui_table_view_cell;
 pub mod ui_toolbar;
@@ -30,7 +31,9 @@ use crate::frameworks::core_animation::ca_animation::{
     kCATransitionFromTop, kCATransitionMoveIn, kCATransitionOglFlip, kCATransitionReveal,
     CAMediaTimingFillMode,
 };
-use crate::frameworks::core_animation::ca_layer::{set_contents_gravity, ContentsGravity};
+use crate::frameworks::core_animation::ca_layer::{
+    drawing_rect, set_contents_gravity, ContentsGravity,
+};
 use crate::frameworks::core_animation::ca_media_timing_function::{
     kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut,
     kCAMediaTimingFunctionEaseOut, kCAMediaTimingFunctionLinear,
@@ -46,8 +49,8 @@ use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str,
 use crate::frameworks::foundation::{ns_array, NSInteger, NSTimeInterval, NSUInteger};
 use crate::mem::{ConstVoidPtr, GuestUSize};
 use crate::objc::{
-    autorelease, id, msg, msg_class, msg_send, nil, objc_classes, release, retain,
-    todo_objc_setter, Class, ClassExports, HostObject, NSZonePtr, ObjC, SEL,
+    autorelease, id, msg, msg_class, msg_send, nil, objc_classes, release, retain, Class,
+    ClassExports, HostObject, NSZonePtr, ObjC, SEL,
 };
 use crate::Environment;
 
@@ -114,8 +117,18 @@ pub struct UIViewHostObject {
     autoresizing_mask: UIViewAutoresizing,
     autoresizes_subviews: bool,
     content_mode: UIViewContentMode,
+    /// Retained.
+    gesture_recognizers: Vec<id>,
 }
 impl HostObject for UIViewHostObject {}
+
+/// A view's gesture recognizers.
+pub fn gesture_recognizers(env: &Environment, view: id) -> Vec<id> {
+    env.objc
+        .borrow::<UIViewHostObject>(view)
+        .gesture_recognizers
+        .clone()
+}
 
 type UIViewAutoresizing = NSUInteger;
 const UIViewAutoresizingNone: UIViewAutoresizing = 0;
@@ -166,6 +179,7 @@ impl Default for UIViewHostObject {
             autoresizing_mask: UIViewAutoresizingNone,
             autoresizes_subviews: true,
             content_mode: UIViewContentModeScaleToFill,
+            gesture_recognizers: Vec::new(),
         }
     }
 }
@@ -237,6 +251,74 @@ fn animation_selector(
     let selector = env.objc.lookup_selector(default)?;
     let responds: bool = msg![env; delegate respondsToSelector:selector];
     responds.then_some(selector)
+}
+
+/// The window a view is in, or the view itself if it's a window.
+fn window_of(env: &mut Environment, view: id) -> id {
+    if view == nil {
+        return nil;
+    }
+    let window_class = env.objc.get_known_class("UIWindow", &mut env.mem);
+    let class: Class = msg![env; view class];
+    if env.objc.class_is_subclass_of(class, window_class) {
+        view
+    } else {
+        msg![env; view window]
+    }
+}
+
+/// Sends `willMoveToWindow:` or `didMoveToWindow` to a view and all of its
+/// subviews, parents first.
+fn notify_window_move(env: &mut Environment, view: id, new_window: Option<id>) {
+    match new_window {
+        Some(window) => () = msg![env; view willMoveToWindow:window],
+        None => () = msg![env; view didMoveToWindow],
+    }
+    let subviews = env.objc.borrow::<UIViewHostObject>(view).subviews.clone();
+    for subview in subviews {
+        notify_window_move(env, subview, new_window);
+    }
+}
+
+/// What changes as `view` moves to `new_superview` (nil: removed): whether
+/// its superview does, and whether its window does.
+struct Move {
+    superview_changes: bool,
+    window_changes: bool,
+}
+
+/// The `will...` notifications, sent before a view moves.
+fn will_move(env: &mut Environment, new_superview: id, view: id) -> Move {
+    let old_superview = env.objc.borrow::<UIViewHostObject>(view).superview;
+    let old_window = window_of(env, view);
+    let new_window = window_of(env, new_superview);
+    let moving = Move {
+        superview_changes: old_superview != new_superview,
+        window_changes: old_window != new_window,
+    };
+    if moving.superview_changes {
+        () = msg![env; view willMoveToSuperview:new_superview];
+        if old_superview != nil && new_superview != nil {
+            () = msg![env; old_superview willRemoveSubview:view];
+        }
+    }
+    if moving.window_changes {
+        notify_window_move(env, view, Some(new_window));
+    }
+    moving
+}
+
+/// The `did...` notifications, sent after a view has moved.
+fn did_move(env: &mut Environment, new_superview: id, view: id, moving: Move) {
+    if moving.superview_changes {
+        () = msg![env; view didMoveToSuperview];
+    }
+    if moving.window_changes {
+        notify_window_move(env, view, None);
+    }
+    if moving.superview_changes && new_superview != nil {
+        () = msg![env; new_superview didAddSubview:view];
+    }
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -366,6 +448,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (())commitAnimations {
     log_dbg!("[UIView commitAnimations]");
+    // iPhone OS ignores a commit with no block open.
+    if env.framework_state.uikit.ui_view.animation_block_count == 0 {
+        log!("[UIView commitAnimations] with no beginAnimations, ignored");
+        return;
+    }
 
     add_view_transition(env);
     // TODO: What if there's interleaved UIView animations and CATransactions?
@@ -626,6 +713,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(this);
     if std::mem::take(&mut host_obj.needs_layout) {
         () = msg![env; this layoutSubviews];
+        // As on iOS, adding subviews while laying out doesn't make the view
+        // lay out again (else tables and bars did so every frame).
+        env.objc.borrow_mut::<UIViewHostObject>(this).needs_layout = false;
     }
     let subviews = env.objc.borrow::<UIViewHostObject>(this).subviews.clone();
     // Laying out one could remove another.
@@ -691,8 +781,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if env.objc.borrow::<UIViewHostObject>(view).superview == this {
         () = msg![env; this bringSubviewToFront:view];
     } else {
+        let moving = will_move(env, this, view);
         retain(env, view);
-        () = msg![env; view removeFromSuperview];
+        () = msg![env; view _touchHLE_removeFromSuperview];
         let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
         subview_obj.superview = this;
         let subview_layer = subview_obj.layer;
@@ -700,15 +791,21 @@ pub const CLASSES: ClassExports = objc_classes! {
         this_obj.subviews.push(view);
         let this_layer = this_obj.layer;
         () = msg![env; this_layer addSublayer:subview_layer];
+        did_move(env, this, view, moving);
     }
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
 }
 
 - (())insertSubview:(id)view atIndex:(NSInteger)index {
-    assert!(view != nil);
+    // Like addSubview:, nil is ignored, as on iOS.
+    if view == nil {
+        log_dbg!("Tolerating [(UIView*){:?} insertSubview:nil atIndex:]", this);
+        return;
+    }
+    let moving = will_move(env, this, view);
     retain(env, view);
-    () = msg![env; view removeFromSuperview];
+    () = msg![env; view _touchHLE_removeFromSuperview];
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     subview_obj.superview = this;
@@ -720,17 +817,25 @@ pub const CLASSES: ClassExports = objc_classes! {
         ..
     } = env.objc.borrow_mut(this);
 
-    subviews.insert(index as usize, view);
-
+    // Past the end, it goes on top, as on iOS.
     assert!(index >= 0);
+    let index = (index as usize).min(subviews.len());
+    subviews.insert(index, view);
+
     () = msg![env; this_layer insertSublayer:subview_layer atIndex:(index as u32)];
+    did_move(env, this, view, moving);
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
 }
 
 - (())insertSubview:(id)view belowSubview:(id)sibling {
+    if view == nil {
+        log_dbg!("Tolerating [(UIView*){:?} insertSubview:nil belowSubview:]", this);
+        return;
+    }
+    let moving = will_move(env, this, view);
     retain(env, view);
-    () = msg![env; view removeFromSuperview];
+    () = msg![env; view _touchHLE_removeFromSuperview];
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     subview_obj.superview = this;
@@ -748,6 +853,37 @@ pub const CLASSES: ClassExports = objc_classes! {
     subviews.insert(idx, view);
 
     () = msg![env; this_layer insertSublayer:subview_layer below:sibling_layer];
+    did_move(env, this, view, moving);
+    () = msg![env; this setNeedsLayout];
+    () = msg![env; view setNeedsLayout];
+}
+
+- (())insertSubview:(id)view aboveSubview:(id)sibling {
+    if view == nil {
+        log_dbg!("Tolerating [(UIView*){:?} insertSubview:nil aboveSubview:]", this);
+        return;
+    }
+    let moving = will_move(env, this, view);
+    retain(env, view);
+    () = msg![env; view _touchHLE_removeFromSuperview];
+
+    let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
+    subview_obj.superview = this;
+    let subview_layer = subview_obj.layer;
+
+    let sibling_layer = env.objc.borrow_mut::<UIViewHostObject>(sibling).layer;
+
+    let &mut UIViewHostObject {
+        ref mut subviews,
+        layer: this_layer,
+        ..
+    } = env.objc.borrow_mut(this);
+
+    let idx = subviews.iter().position(|&subview2| subview2 == sibling).unwrap();
+    subviews.insert(idx + 1, view);
+
+    () = msg![env; this_layer insertSublayer:subview_layer above:sibling_layer];
+    did_move(env, this, view, moving);
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
 }
@@ -805,6 +941,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())removeFromSuperview {
+    let superview = env.objc.borrow::<UIViewHostObject>(this).superview;
+    if superview == nil {
+        return;
+    }
+    () = msg![env; superview willRemoveSubview:this];
+    let moving = will_move(env, nil, this);
+    // Kept alive for the notifications that follow.
+    retain(env, this);
+    () = msg![env; this _touchHLE_removeFromSuperview];
+    did_move(env, nil, this, moving);
+    release(env, this);
+}
+// Without notifications, for when a view moves to another superview.
+- (())_touchHLE_removeFromSuperview {
     let &mut UIViewHostObject {
         ref mut superview,
         layer: this_layer,
@@ -823,6 +973,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, this);
 }
 
+// Notifications for subclasses, sent as views are added and removed.
+- (())willMoveToSuperview:(id)_new_superview {}
+- (())didMoveToSuperview {}
+- (())willMoveToWindow:(id)_new_window {}
+- (())didMoveToWindow {}
+- (())didAddSubview:(id)_subview {}
+- (())willRemoveSubview:(id)_subview {}
+
 - (())dealloc {
     let UIViewHostObject {
         layer,
@@ -837,7 +995,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         autoresizing_mask: _,
         autoresizes_subviews: _,
         content_mode: _,
+        gesture_recognizers,
     } = std::mem::take(env.objc.borrow_mut(this));
+
+    for recognizer in gesture_recognizers {
+        () = msg![env; recognizer _touchHLE_setView:nil];
+        release(env, recognizer);
+    }
 
     release(env, layer);
     assert!(view_controller == nil);
@@ -857,6 +1021,56 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)layer {
     env.objc.borrow_mut::<UIViewHostObject>(this).layer
+}
+
+// iPhone OS 3.2. A recognizer belongs to one view at a time.
+- (())addGestureRecognizer:(id)recognizer {
+    let old_view: id = msg![env; recognizer view];
+    if old_view == this {
+        return;
+    }
+    retain(env, recognizer);
+    if old_view != nil {
+        () = msg![env; old_view removeGestureRecognizer:recognizer];
+    }
+    () = msg![env; recognizer _touchHLE_setView:this];
+    env.objc
+        .borrow_mut::<UIViewHostObject>(this)
+        .gesture_recognizers
+        .push(recognizer);
+}
+- (())removeGestureRecognizer:(id)recognizer {
+    let recognizers = &mut env.objc.borrow_mut::<UIViewHostObject>(this).gesture_recognizers;
+    let Some(i) = recognizers.iter().position(|&r| r == recognizer) else {
+        return;
+    };
+    recognizers.remove(i);
+    () = msg![env; recognizer _touchHLE_setView:nil];
+    release(env, recognizer);
+}
+- (id)gestureRecognizers {
+    let recognizers = gesture_recognizers(env, this);
+    if recognizers.is_empty() {
+        return nil;
+    }
+    for &recognizer in &recognizers {
+        retain(env, recognizer);
+    }
+    let array = ns_array::from_vec(env, recognizers);
+    autorelease(env, array)
+}
+- (())setGestureRecognizers:(id)recognizers { // NSArray*
+    for old in gesture_recognizers(env, this) {
+        () = msg![env; this removeGestureRecognizer:old];
+    }
+    if recognizers == nil {
+        return;
+    }
+    let count: NSUInteger = msg![env; recognizers count];
+    for i in 0..count {
+        let recognizer: id = msg![env; recognizers objectAtIndex:i];
+        () = msg![env; this addGestureRecognizer:recognizer];
+    }
 }
 
 - (bool)isHidden {
@@ -910,30 +1124,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer setBackgroundColor:color]
 }
 
-// TODO: support setNeedsDisplayInRect:
+- (())setNeedsDisplayInRect:(CGRect)rect {
+    if draws_itself(env, this) {
+        let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+        msg![env; layer setNeedsDisplayInRect:rect]
+    }
+}
 - (())setNeedsDisplay {
-    // UIView has a method called drawRect: that subclasses override if they
-    // need custom drawing. touchHLE's UIView (a CALayerDelegate) provides
-    // an implementation of drawLayer:inContext: that calls drawRect:.
-    // This maintains a clean separation of UIView and CALayer.
-    //
-    // To avoid wasting space and time on unnecessary bitmaps and drawing,
-    // let's optimize here by only marking the layer as needing display if
-    // the UIView's subclass overrides drawRect: or drawLayer:inContext:.
-    let this_class = ObjC::read_isa(this, &env.mem);
-
-    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
-
-    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
-    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
-
-    if env
-        .objc
-        .class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
-        || env
-            .objc
-            .class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class)
-    {
+    if draws_itself(env, this) {
         let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
         msg![env; layer setNeedsDisplay]
     }
@@ -1012,6 +1210,7 @@ pub const CLASSES: ClassExports = objc_classes! {
       inContext:(CGContextRef)context {
     let mut bounds: CGRect = msg![env; layer bounds];
     bounds.origin = CGPoint { x: 0.0, y: 0.0 }; // FIXME: not tested
+    let bounds = drawing_rect(env, layer).unwrap_or(bounds);
     if env.objc.borrow::<UIViewHostObject>(this).clears_context_before_drawing {
         CGContextClearRect(env, context, bounds);
     }
@@ -1058,7 +1257,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let responder: id = env.framework_state.uikit.ui_responder.first_responder;
     let class = msg![env; responder class];
     let ui_text_field_class = env.objc.get_known_class("UITextField", &mut env.mem);
-    if responder != nil && env.objc.class_is_subclass_of(class, ui_text_field_class) {
+    let ui_text_view_class = env.objc.get_known_class("UITextView", &mut env.mem);
+    if responder != nil
+        && (env.objc.class_is_subclass_of(class, ui_text_field_class)
+            || env.objc.class_is_subclass_of(class, ui_text_view_class))
+    {
         // we need to check if text field is in the current view hierarchy
         let mut to_find = responder;
         while to_find != nil {
@@ -1090,7 +1293,11 @@ pub const CLASSES: ClassExports = objc_classes! {
                fromView:(id)other { // UIView*
     if other == nil {
         let window: id = msg![env; this window];
-        assert!(window != nil);
+        if window == nil {
+            // The top of its own tree stands in for a window, as on iOS.
+            let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+            return msg![env; this_layer convertPoint:point fromLayer:nil];
+        }
         return msg![env; this convertPoint:point fromView:window]
     }
     let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -1101,7 +1308,11 @@ pub const CLASSES: ClassExports = objc_classes! {
                  toView:(id)other { // UIView*
     if other == nil {
         let window: id = msg![env; this window];
-        assert!(window != nil);
+        if window == nil {
+            // The top of its own tree stands in for a window, as on iOS.
+            let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+            return msg![env; this_layer convertPoint:point toLayer:nil];
+        }
         return msg![env; this convertPoint:point toView:window]
     }
     let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -1112,7 +1323,11 @@ pub const CLASSES: ClassExports = objc_classes! {
              fromView:(id)other { // UIView*
     if other == nil {
         let window: id = msg![env; this window];
-        assert!(window != nil);
+        if window == nil {
+            // The top of its own tree stands in for a window, as on iOS.
+            let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+            return msg![env; this_layer convertRect:rect fromLayer:nil];
+        }
         return msg![env; this convertRect:rect fromView:window]
     }
     let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -1123,7 +1338,11 @@ pub const CLASSES: ClassExports = objc_classes! {
                toView:(id)other { // UIView*
     if other == nil {
         let window: id = msg![env; this window];
-        assert!(window != nil);
+        if window == nil {
+            // The top of its own tree stands in for a window, as on iOS.
+            let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+            return msg![env; this_layer convertRect:rect toLayer:nil];
+        }
         return msg![env; this convertRect:rect toView:window]
     }
     let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -1162,10 +1381,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setContentScaleFactor:(CGFloat)factor {
-    todo_objc_setter!(this, factor);
+    let layer: id = msg![env; this layer];
+    () = msg![env; layer setContentsScale:factor];
 }
 - (CGFloat)contentScaleFactor {
-    1.0 // TODO
+    let layer: id = msg![env; this layer];
+    msg![env; layer contentsScale]
 }
 
 @end
@@ -1236,7 +1457,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if started_animation_count == 0 && delegate != nil && will_start_selector.is_some() {
         let will_start_selector = will_start_selector.unwrap();
         log_dbg!("Notifying delegate {:?} {:?} {} with args {:?}, {:?}", delegate, will_start_selector, will_start_selector.as_str(&env.mem), animation_id, context);
-        () = msg_send(env, (delegate, will_start_selector, animation_id, context));
+        if delegate_responds(env, delegate, will_start_selector) {
+            () = msg_send(env, (delegate, will_start_selector, animation_id, context));
+        }
     }
     env.objc.borrow_mut::<UIViewAnimationDelegateHostObject>(this).started_animation_count = new_started_animation_count;
 }
@@ -1262,13 +1485,28 @@ pub const CLASSES: ClassExports = objc_classes! {
         let did_stop_selector = did_stop_selector.unwrap();
         let finished: id = msg_class![env; NSNumber numberWithBool:finished];
         log_dbg!("Notifying delegate {:?} {:?} {} with args {:?}, {:?}, {:?}", delegate, did_stop_selector, did_stop_selector.as_str(&env.mem), animation_id, finished, context);
-        () = msg_send(env, (delegate, did_stop_selector, animation_id, finished, context));
+        if delegate_responds(env, delegate, did_stop_selector) {
+            () = msg_send(env, (delegate, did_stop_selector, animation_id, finished, context));
+        }
     }
 }
 
 @end
 
 };
+
+/// UIKit only sends an animation's selectors if the delegate has them.
+fn delegate_responds(env: &mut Environment, delegate: id, selector: SEL) -> bool {
+    let responds: bool = msg![env; delegate respondsToSelector:selector];
+    if !responds {
+        log!(
+            "Animation delegate {:?} doesn't respond to {}, not sent",
+            delegate,
+            selector.as_str(&env.mem),
+        );
+    }
+    responds
+}
 
 /// Whether a layer is in a window's layer tree, and so gets drawn.
 /// For `setAnimationTransition:forView:cache:`: adds the transition to the
@@ -1392,4 +1630,28 @@ fn autoresize_axis(
         }
     };
     (pos + share(0), (size + share(1)).max(0.0))
+}
+
+/// Whether this view's class overrides `drawRect:` or `drawLayer:inContext:`.
+fn draws_itself(env: &mut Environment, this: id) -> bool {
+    // UIView has a method called drawRect: that subclasses override if they
+    // need custom drawing. touchHLE's UIView (a CALayerDelegate) provides
+    // an implementation of drawLayer:inContext: that calls drawRect:.
+    // This maintains a clean separation of UIView and CALayer.
+    //
+    // To avoid wasting space and time on unnecessary bitmaps and drawing,
+    // let's optimize here by only marking the layer as needing display if
+    // the UIView's subclass overrides drawRect: or drawLayer:inContext:.
+    let this_class = ObjC::read_isa(this, &env.mem);
+
+    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
+
+    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
+    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
+
+    env.objc
+        .class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
+        || env
+            .objc
+            .class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class)
 }

@@ -20,7 +20,7 @@ use crate::objc::{
 use crate::Environment;
 use plist::Value;
 use std::io::Cursor;
-use std::ops::Add;
+use std::ops::{Add, Sub};
 use std::time::{Duration, SystemTime};
 
 pub type NSPropertyListMutabilityOptions = NSUInteger;
@@ -41,13 +41,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)dataFromPropertyList:(id)plist
                     format:(NSPropertyListFormat)format
                 errorDescription:(MutPtr<id>)error_string { // NSString **
-    assert_eq!(format, NSPropertyListBinaryFormat_v1_0); // TODO
-    assert!(error_string.is_null()); // TODO
+    // Serializing doesn't fail here, so there's no error to report,
+    // except for formats that can't be written (OpenStep), as on iOS.
+    if format != NSPropertyListXMLFormat_v1_0
+        && format != NSPropertyListBinaryFormat_v1_0 {
+        log!("dataFromPropertyList: format {} can't be written", format);
+        if !error_string.is_null() {
+            let msg = ns_string::from_rust_string(
+                env,
+                format!("Property list format {} not supported", format),
+            );
+            let msg = autorelease(env, msg);
+            env.mem.write(error_string, msg);
+        }
+        return nil;
+    }
 
     let value = serialize_plist(env, plist);
     log_dbg!("dataFromPropertyList value {:?}", value);
     let mut buf = Vec::new();
-    value.to_writer_binary(&mut buf).unwrap();
+    if format == NSPropertyListXMLFormat_v1_0 {
+        value.to_writer_xml(&mut buf).unwrap();
+    } else {
+        value.to_writer_binary(&mut buf).unwrap();
+    }
     let len: u32 = buf.len().try_into().unwrap();
     log_dbg!("dataFromPropertyList buf len {}", len);
     let ptr = env.mem.alloc(len);
@@ -195,7 +212,11 @@ fn deserialize_plist(
         }
         Value::Date(date_val) => {
             let time: SystemTime = (*date_val).into();
-            let time_interval = time.duration_since(apple_epoch()).unwrap().as_secs_f64();
+            // Dates before 2001 are negative.
+            let time_interval = match time.duration_since(apple_epoch()) {
+                Ok(after) => after.as_secs_f64(),
+                Err(before) => -before.duration().as_secs_f64(),
+            };
             let date: id = msg_class![env; NSDate alloc];
             msg![env; date initWithTimeIntervalSinceReferenceDate:time_interval]
         }
@@ -243,6 +264,7 @@ fn serialize_plist(env: &mut Environment, plist: id) -> Value {
     let dict_class = env.objc.get_known_class("NSDictionary", &mut env.mem);
     let arr_class = env.objc.get_known_class("NSArray", &mut env.mem);
     let str_class = env.objc.get_known_class("NSString", &mut env.mem);
+    let data_class = env.objc.get_known_class("NSData", &mut env.mem);
 
     if env.objc.class_is_subclass_of(class, dict_class) {
         // only our internal implementation is supported
@@ -301,15 +323,22 @@ fn serialize_plist(env: &mut Environment, plist: id) -> Value {
             NSNumberHostObject::LongLong(ll) => Value::from(*ll),
             NSNumberHostObject::Short(s) => Value::from(*s),
             NSNumberHostObject::Char(c) => Value::from(*c),
-            _ => todo!("num {:?}", num),
+            NSNumberHostObject::UnsignedLongLong(ull) => Value::from(*ull),
+            NSNumberHostObject::UnsignedShort(us) => Value::from(*us),
         }
-    } else if class == env.objc.get_known_class("NSData", &mut env.mem) {
+    } else if env.objc.class_is_subclass_of(class, data_class) {
+        // NSMutableData too: it has the same host object.
         let data = env.objc.borrow::<NSDataHostObject>(plist);
         let buffer_slice = env.mem.bytes_at(data.bytes.cast(), data.length);
         Value::Data(buffer_slice.to_vec())
     } else if class == env.objc.get_known_class("NSDate", &mut env.mem) {
         let date = env.objc.borrow::<NSDateHostObject>(plist);
-        let time = apple_epoch().add(Duration::from_secs_f64(date.time_interval));
+        let interval = date.time_interval;
+        let time = if interval >= 0.0 {
+            apple_epoch().add(Duration::from_secs_f64(interval))
+        } else {
+            apple_epoch().sub(Duration::from_secs_f64(-interval))
+        };
         Value::Date(time.into())
     } else {
         unimplemented!("class {}", env.objc.get_class_name(class))

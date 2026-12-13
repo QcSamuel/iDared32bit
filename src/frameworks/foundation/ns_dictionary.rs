@@ -23,10 +23,10 @@ use crate::frameworks::foundation::ns_keyed_archiver::{
     encode_object, get_value_to_encode_for_current_key,
 };
 use crate::fs::GuestPath;
-use crate::mem::{ConstPtr, MutPtr, Ptr, SafeRead};
+use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, Ptr, SafeRead};
 use crate::objc::{
-    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, Class,
-    ClassExports, HostObject, NSZonePtr, TrivialHostObject,
+    autorelease, block_invoke, id, msg, msg_class, msg_super, nil, objc_classes, release, retain,
+    Class, ClassExports, HostObject, NSZonePtr, TrivialHostObject,
 };
 use crate::{impl_HostObject_with_superclass, Environment};
 use std::collections::hash_map::Entry;
@@ -290,20 +290,15 @@ pub fn init_with_objects_and_keys(
     first_object: id,
     mut va_args: VaList,
 ) -> id {
-    let first_key: id = va_args.next(env);
-    assert!(first_key != nil); // TODO: raise proper exception
-
     let mut host_object = <DictionaryHostObject as Default>::default();
-    host_object.insert(env, first_key, first_object, /* copy_key: */ true);
 
-    loop {
-        let object: id = va_args.next(env);
-        if object == nil {
-            break;
-        }
+    // A nil first object ends the list at once: an empty dictionary.
+    let mut object = first_object;
+    while object != nil {
         let key: id = va_args.next(env);
         assert!(key != nil); // TODO: raise proper exception
         host_object.insert(env, key, object, /* copy_key: */ true);
+        object = va_args.next(env);
     }
 
     *env.objc.borrow_mut(this) = host_object;
@@ -313,17 +308,21 @@ pub fn init_with_objects_and_keys(
 
 /// Helper function to share `initWithDictionary:` implementations
 fn init_with_dictionary_common(env: &mut Environment, this: id, other_dict: id) -> id {
-    let other_host_object: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(other_dict));
-
+    // Through messages, so a game's own NSDictionary subclass works too. A
+    // nil dictionary has no keys, so it gives an empty one, as on iOS.
     let mut host_object = <DictionaryHostObject as Default>::default();
 
-    for key in other_host_object.iter_keys() {
-        let object = other_host_object.lookup(env, key);
+    let enumerator: id = msg![env; other_dict keyEnumerator];
+    loop {
+        let key: id = msg![env; enumerator nextObject];
+        if key == nil {
+            break;
+        }
+        let object: id = msg![env; other_dict objectForKey:key];
         host_object.insert(env, key, object, /* copy_key: */ true);
     }
 
     *env.objc.borrow_mut(this) = host_object;
-    *env.objc.borrow_mut(other_dict) = other_host_object;
     this
 }
 
@@ -392,7 +391,7 @@ fn all_keys_for_object_common(env: &mut Environment, this: id, obj: id) -> id {
 
     let host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(this));
     host_obj.map.values().flatten().for_each(|&(key, value)| {
-        let equal = msg![env; obj isEqual:value];
+        let equal = msg![env; value isEqual:obj];
         if equal {
             () = msg![env; res addObject:key];
         }
@@ -493,7 +492,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if url == nil {
         return nil;
     }
-    let path = ns_url::to_rust_path(env, url);
+    let Some(path) = ns_url::to_rust_path_if_local(env, url) else {
+        return nil;
+    };
     deserialize_plist_from_file(env, &path, /* array_expected: */ false)
 }
 
@@ -546,6 +547,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, keys);
     autorelease(env, res)
 }
+- (())enumerateKeysAndObjectsUsingBlock:(ConstVoidPtr)block {
+    // void (^)(id key, id obj, BOOL *stop)
+    let invoke = block_invoke(env, block);
+    let stop: MutPtr<bool> = env.mem.alloc_and_write(false);
+    let keys: id = msg![env; this allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    for i in 0..count {
+        let key: id = msg![env; keys objectAtIndex:i];
+        let object: id = msg![env; this objectForKey:key];
+        () = invoke.call_from_host(env, (block, key, object, stop));
+        if env.mem.read(stop) {
+            break;
+        }
+    }
+    env.mem.free(stop.cast());
+}
 - (id)allValues {
     let keys: id = msg![env; this allKeys];
     let count: NSUInteger = msg![env; keys count];
@@ -566,7 +583,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     for i in 0..count {
         let key: id = msg![env; keys objectAtIndex:i];
         let value: id = msg![env; this objectForKey:key];
-        if msg![env; obj isEqual:value] {
+        if msg![env; value isEqual:obj] {
             () = msg![env; res addObject:key];
         }
     }
@@ -712,7 +729,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if url == nil {
         return nil;
     }
-    let path = ns_url::to_rust_path(env, url);
+    let Some(path) = ns_url::to_rust_path_if_local(env, url) else {
+        return nil;
+    };
     let tmp = deserialize_plist_from_file(env, &path, /* array_expected: */ false);
     if tmp == nil {
         return nil;

@@ -5,8 +5,11 @@
  */
 //! `NSData` and `NSMutableData`.
 
+use super::ns_error::NSFileWriteUnknownError;
+use super::ns_file_manager::set_file_error;
 use super::ns_string::{from_rust_string, to_rust_string};
 use super::{NSRange, NSUInteger};
+use crate::frameworks::foundation::ns_keyed_archiver::set_value_to_encode_for_current_key;
 use crate::frameworks::foundation::ns_keyed_unarchiver::decode_current_data;
 use crate::fs::GuestPath;
 use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr, Ptr};
@@ -184,6 +187,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.fs.write(GuestPath::new(&file), slice).is_ok()
 }
 
+// The options (atomic, file protection) make no difference here.
+- (bool)writeToFile:(id)path // NSString*
+            options:(NSUInteger)_options
+              error:(MutPtr<id>)error { // NSError**
+    let written: bool = msg![env; this writeToFile:path atomically:true];
+    if !written {
+        set_file_error(env, error, NSFileWriteUnknownError);
+    }
+    written
+}
+
 // The bytes in hex, in groups of four, e.g. "<48656c6c 6f>".
 - (id)description {
     let host_object = env.objc.borrow::<NSDataHostObject>(this);
@@ -218,6 +232,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // NSCoding implementation
+// Written as plain data, as Apple's NSKeyedArchiver does. TODO: mutable
+// data comes back immutable.
+- (())encodeWithCoder:(id)coder {
+    let bytes: ConstVoidPtr = msg![env; this bytes];
+    let length: NSUInteger = msg![env; this length];
+    let bytes = env.mem.bytes_at(bytes.cast(), length).to_vec();
+    set_value_to_encode_for_current_key(env, coder, plist::Value::Data(bytes));
+}
 - (id)initWithCoder:(id)coder {
     release(env, this);
     // Note: Assuming NSKeyedUnarchiver as coder here
@@ -375,7 +397,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 pub fn to_rust_slice(env: &mut Environment, data: id) -> &[u8] {
     let borrowed_data = env.objc.borrow::<NSDataHostObject>(data);
-    assert!(!borrowed_data.bytes.is_null() && borrowed_data.length != 0);
+    // Empty data is valid, and may have no bytes at all.
+    if borrowed_data.length == 0 {
+        return &[];
+    }
+    assert!(!borrowed_data.bytes.is_null());
     env.mem
         .bytes_at(borrowed_data.bytes.cast(), borrowed_data.length)
 }
